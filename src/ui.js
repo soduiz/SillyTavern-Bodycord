@@ -22,7 +22,7 @@ import { parseFictionDate, formatFictionDate, calendarSummary, diffDays, addDays
 import {
     targetList, displayName, state, setActive, commit, createTarget, inRealChat, MAX_SNAPSHOTS,
     measureSnapshots,
-    bodyLockOf, canBePregnantTarget, cycleModeBadgeOf, isUserKey, USER_KEY, userSelfLabel, userLabel,
+    bodyLockOf, canBePregnantTarget, cycleModeBadgeOf, isUserKey, USER_KEY, userSelfLabel, userLabel, actorLabel,
     identOf, trackingRoster, candidateInfo, filterTargets, targetPatchCount,
     periodModeOf, setPeriodModeOf, achievementCount,
     childrenOf, addChildren, updateChild, removeChild, childAgeText, storyDateNow, childCount,
@@ -1579,7 +1579,7 @@ export function resetLyricCfgAndApply() { return resetLyricCfg(); }
  *   · `manifest.json` 的 `version` 也写成同一个完整串（酒馆扩展卡片上显示的就是它）✓
  */
 export const PLUGIN_VERSION = '2.7';
-export const BUILD_STAMP = '2026-11-27-2';
+export const BUILD_STAMP = '2026-11-29-7';
 /** 界面上给人看的完整版本串：`1.0（构建号）` */
 export const BUILD_LABEL = PLUGIN_VERSION + '（' + BUILD_STAMP + '）';
 
@@ -4288,7 +4288,7 @@ function buildKnownFactsBox(t) {
         // 新的在前；按 `by`（致孕方）分组，组的先后＝这个组最近一笔的先后 ✓
         const groups = new Map();
         for (const x of mine.slice().reverse()) {
-            const who = String(x.by || '').trim() || '未标注';
+            const who = actorLabel(x.by, '未标注');
             if (!groups.has(who)) groups.set(who, []);
             groups.get(who).push(x);
         }
@@ -5362,6 +5362,12 @@ function openFieldEditor(focusKey) {
     // ★ 2026-10-26：孕周 / 预产期那几格也要吃「保存」那颗按钮
     //   （需求方填了周数直接点保存 ⇒ 原来只有那颗「设为这个孕周」才生效，保存等于没反应 ✗）
     let pregApply = null;
+    // ★ 2026-11-29：剧情日期也要吃弹窗底下那颗「保存」（只填日期不点那块自己的按钮时，
+    //   原来点了保存只弹「已保存」、日期一个字没动 ✗）
+    //   ⇒ 弹窗保存先 `planDate()` 校验（不合法就整趟不写、别先喊已保存），
+    //     等其它字段都落完再 `saveDate()`（日期一动会重算派生值，顺序反了会把新值盖回去 ✗）
+    let datePlan = null;
+    let dateSave = null;
     // ★ 敏感带表（延后模式）留给我们的落地入口：保存时调它（只有真改过才写 ✓）
     let flushZones = null;
 
@@ -5484,11 +5490,13 @@ function openFieldEditor(focusKey) {
                     btn.classList.toggle('bc-btn-off', !!why);
                 }
 
-                function save() {
-                    const why = whyNow();
-                    if (why) { window.toastr?.warning?.(why); return; }
+                /** 只校验、不落地（给弹窗的「保存」先问一遍；不合法就整趟别写 ✗） */
+                function planDate() {
+                    // 没填这一格 ⇒ 跟保存无关，先放行（别拿"现在能不能改日期"去挡别的字段 ✓）
                     const raw = String(dateIn.value || '').trim();
-                    if (!raw) { window.toastr?.warning?.('先把日期填上'); return; }
+                    if (!raw) return { ok: false, empty: true };
+                    const why = whyNow();
+                    if (why) return { ok: false, warn: why };
                     // ★★ 2026-11-04：**先解析、先校验，最后才写** ——
                     //   这条入口原来没有"会把已记日期挤到历法第一天之前"的预检（两颗方向按钮有），
                     //   把日期改早会把孩子生日 / 成就 / 周期锚点**静默压成历法第一天** ✗
@@ -5496,10 +5504,7 @@ function openFieldEditor(focusKey) {
                     const pick = (() => {
                         try { const p = parseFictionDate(raw); return p ? formatFictionDate(p) : ''; } catch { return ''; }
                     })();
-                    if (!pick) {
-                        window.toastr?.warning?.('这个日期读不出来：照现在这套写法填，例如「' + fmtEg + '」');
-                        return;
-                    }
+                    if (!pick) return { ok: false, warn: '这个日期读不出来：照现在这套写法填，例如「' + fmtEg + '」' };
                     const oldD = (() => { try { return currentDate() || ''; } catch { return ''; } })();
                     let dd = 0;
                     if (moveRecorded && oldD) {
@@ -5509,19 +5514,23 @@ function openFieldEditor(focusKey) {
                         let can = true;
                         try { can = canShiftRecordedDatesBy(dd); } catch { can = false; }
                         if (!can) {
-                            window.toastr?.warning?.('改不了：已经记下的日期里有更早的记录，一起改会掉到历法第一天之前。把日期改成更晚的，或者选「只改今天」');
-                            return;
+                            return { ok: false, warn: '改不了：已经记下的日期里有更早的记录，一起改会掉到历法第一天之前。把日期改成更晚的，或者选「只改今天」' };
                         }
                     }
-                    if (!setCurrentDate(pick, 'story')) {
+                    return { ok: true, pick, dd };
+                }
+
+                /** 真落地；返回一句给玩家看的话（失败返回空串） */
+                function saveDate(prep) {
+                    if (!setCurrentDate(prep.pick, 'story')) {
                         window.toastr?.warning?.('这个日期读不出来：照现在这套写法填，例如「' + fmtEg + '」');
-                        return;
+                        return '';
                     }
                     const nextD = (() => { try { return currentDate() || ''; } catch { return ''; } })();
                     // ★ 「记下的日期一起改」：所有记下的日期一起改到新日期 ⇒ 之间的天数不变（孕周 / 周期第几天都不受影响 ✓）
                     let moved = 0;
-                    if (dd) {
-                        try { moved = shiftRecordedDatesBy(dd); } catch (e) { console.warn('[Bodycord] 一起改已记日期失败', e); }
+                    if (prep.dd) {
+                        try { moved = shiftRecordedDatesBy(prep.dd); } catch (e) { console.warn('[Bodycord] 一起改已记日期失败', e); }
                     }
                     // 钟点（历法开了「记钟点」才出现那一格）
                     let timeNote = '';
@@ -5562,10 +5571,24 @@ function openFieldEditor(focusKey) {
                     dateIn.value = '';
                     timeIn.value = '';
                     paint();
-                    window.toastr?.success?.('已把剧情日期设为 ' + nextD
+                    return '已把剧情日期设为 ' + nextD
                         + (moved ? ('，记下的日期一起改了 ' + moved + ' 处') : '')
-                        + timeNote + lateNote);
+                        + timeNote + lateNote;
                 }
+
+                /** 那块自己的按钮：校验 + 落地 + 单独提示 ✓ */
+                function save() {
+                    const p = planDate();
+                    if (!p.ok) {
+                        window.toastr?.warning?.(p.warn || '先把日期填上');
+                        return;
+                    }
+                    const msg = saveDate(p);
+                    if (msg) window.toastr?.success?.(msg);
+                }
+                // 给弹窗底下那颗「保存」用（见 onSave ✓）
+                datePlan = planDate;
+                dateSave = saveDate;
 
                 db.appendChild(nowLine);
                 db.appendChild(h('div', { class: 'bc-row' },
@@ -5931,6 +5954,14 @@ function openFieldEditor(focusKey) {
             }, 60);
         },
         onSave: () => {
+            // ★★ 2026-11-29：剧情日期也吃这颗「保存」——
+            //   先只校验（不写）：日期填错了就整趟别存，更不能先弹「已保存」✗
+            let dp = null;
+            try { if (datePlan) dp = datePlan(); } catch { dp = null; }
+            if (dp && !dp.ok && !dp.empty) {
+                window.toastr?.warning?.(dp.warn);
+                return;
+            }
             // ★★ 敏感带表（延后模式）：真改过才写，落地跟这颗保存一起 ✓
             //   （没碰那张表就一个字都不写 ⇒ 不会平白打上"手改"标记 ✗）
             try { flushZones?.(); } catch { /* 忽略：别挡保存 */ }
@@ -5960,12 +5991,19 @@ function openFieldEditor(focusKey) {
             try { syncLastFloorSnapshot(); } catch { /* 忽略 */ }
             try { refreshAllFloors(); } catch { /* 忽略 */ }
             refreshAll();
+            // ★ 日期放在最后落地：它一动会重算阶段 / 孕周这些派生值，
+            //   先改日期再写 draft 的话，新算出来的值会被打开时那份旧 draft 盖回去 ✗
+            let dateMsg = '';
+            if (dp && dp.ok) {
+                try { dateMsg = dateSave(dp) || ''; } catch (e) { console.warn('[Bodycord] 保存剧情日期失败', e); }
+            }
             const lockedCount = FIELD_DEFS.filter((f) => String(profileAtOpen[f.key] ?? '') !== String(draft[f.key] ?? '')).length;
             // ★ 2026-11-15：这一趟真改过东西 ⇒ 打上"玩家手改"时间戳（推演那边靠它保命）
             noteManualEditIfChanged();
-            window.toastr?.success?.(lockedCount
+            const baseMsg = lockedCount
                 ? `已保存（你改过的 ${lockedCount} 格先听你的；账一变插件就自动接管）`
-                : '已保存');
+                : '已保存';
+            window.toastr?.success?.(dateMsg ? (baseMsg + '；' + dateMsg) : baseMsg);
         },
         // ★ 2026-11-15：点 ✕ 关窗也要记账 —— 弹窗里有些入口（痕迹 / 记录 / 设为孕 / 日期）
         //   是点了就生效的，不点"保存"也真的改了数据 ⇒ 这些也得算手改 ✓

@@ -49,6 +49,9 @@ let _calMode = 'default';
 // ★ 日历下半部分正在编辑的是**哪一天**（直接点击这个日期，
 //   就在日历的下半部分编辑内容 ✓）—— 一个 `{y,m,d}`，跟上面两位一个待遇：状态放外壳 ✓
 let _calSel = null;
+// ★★ 2026-11-29：日历「看谁」筛选（null = 跟着面板当前查看的那个人；'__all__' = 全部；其余 = 对象 key）
+//   跟 `_calYM / _calSel / _calMode` 一个待遇：状态放外壳（HTML 是外壳拼的 ✓）
+let _calWho = null;
 // ★★ 现在这一屏日历是**哪一份日程**（非聊天也能存，就该能搞；
 //   非聊天也可以记录东西，不能剥夺这个权利 ✓）——
 //   true = 不在聊天里 ⇒ 读写的是**全局那份**（现实日历，按设备日期 `YYYY-MM-DD` ✓）
@@ -1170,6 +1173,11 @@ export class BodycordPanel {
             //   只换一个模式标记 ⇒ 下次拼的时候形态就不一样了 ✓
             _calMode = (String(d.mode || '') === 'span') ? 'span' : 'default';
             this.update();
+        } else if (d.type === 'calendarWho') {
+            // ★ 2026-11-29：只改「日历看谁」这一个显示筛选，不动任何数据 ✓
+            const who = String(d.who || '');
+            _calWho = (who === '__all__') ? '__all__' : (who || null);
+            this.update();
         } else if (d.type === 'calendarToday') {
             // ★ 还要一个**跳转回当前日期**的选项 ✓
             //   把 `_calYM` 清空 ⇒ 下次算的时候自己落回"今天那个月" ✓
@@ -1721,6 +1729,7 @@ export class BodycordPanel {
                 _calYM = null;
                 _calSel = null;
                 _calMode = 'default';
+                _calWho = null;      // 换聊天 / 进出聊天 ⇒ 「看谁」回默认（跟当前对象走 ✓）
             }
             // ★ 这一屏读的是哪一份日程（下面所有写入都按它分流 ✓）
             _calReal = !inChat;
@@ -1731,7 +1740,7 @@ export class BodycordPanel {
                 else pruneEmptyCalendarEvents(_calKeepKey());
             } catch { /* 忽略 */ }
             const v = calendarViewHtml({
-                inChat, y: _calYM?.y, m: _calYM?.m, mode: _calMode, sel: _calSel,
+                inChat, y: _calYM?.y, m: _calYM?.m, mode: _calMode, sel: _calSel, who: _calWho,
             });
             _calYM = { y: v.y, m: v.m };
             if (v.sel) _calSel = v.sel;      // 视图会把选区归一到"正在看的那个月" ✓

@@ -985,6 +985,7 @@ function feedSection(container, onChange) {
             '⚠️ 要成对才剥得掉：只有开头、没有 </标签名> 结尾的那种（模型偶尔会写成两边都是开头）剥不了',
             '「剥掉变量更新块」默认关。打开后，送进推演之前会把角色卡用来更新变量的那几段整段删掉：标签名带变量味儿的（variable / jsonpatch / setvar 这类）直接删；名字认不出来、但里面写着变量路径的也删。这类块只给酒馆的变量系统用，推演看了会当成正文。有些卡把叙述也写在里面，所以默认不剥，剥不剥你自己定',
             '例（可以直接复制）：details、summary、scratchpad、draft。想连折叠块一起剥，就把 details 加进来 ✓',
+            '「不剥的关键词」：整段里带着这个词就不剥，网页注释和成对标签都适用，不分大小写。给别的插件用：它往正文里写的时间标记本来会被剥掉，把那个标记里的关键词填进来，推演那边就能看到这条时间。填一个够用的就行，比如 king',
         ],
     });
     const b = box.querySelector('.bc-section-body');
@@ -1005,67 +1006,70 @@ function feedSection(container, onChange) {
     //   内置那几种（面板残留 ＋ 常见的思考块）一直都在剥；这一格只是**追加**你自己的 ✓
     // ★ 「推演前剥掉的标签」改成**胶囊列表**（每加一个标签就变成一个可叉掉的胶囊 ✓）
     //   ⚠️ 存储还是同一格 `s.stripTags`（换行分隔的字符串 ✓）⇒ 老的填法照旧认得 ✓
+    // ★★ 「不剥的关键词」跟它同一个形状（2026-11-29）：整段命中就不剥，
+    //   别的插件写在正文里的标记（时间标之类）靠它保下来 ✓
+    //   两格共用同一个构造（切法 / 清洗 / 回车 / 不许静默 都是同一套口径 ✓）
     {
-        const chipHost = h('div', { class: 'bc-chip-list' });
-        const readTags = () => String(s.stripTags || '').split(/[\n,，、;；/]+/).map((x) => x.trim()).filter(Boolean);
-        const paintTags = () => {
-            chipHost.textContent = '';
-            const names = readTags();
-            // ⚠️ 空的时候**不留小灰字**（那一页有"小灰字总行数"的守卫 ⇒ 空状态靠输入框的
-            //   占位提示说清就够了 ✓）
-            if (!names.length) return;
-            for (const n of names) {
-                chipHost.appendChild(h('span', { class: 'bc-chip' },
-                    h('span', { text: n }),
-                    h('span', {
-                        class: 'bc-chip-x', text: '✕', title: '删掉这个标签',
-                        onclick: () => {
-                            s.stripTags = readTags().filter((x) => x !== n).join('\n');
-                            save();
-                            paintTags();
-                        },
-                    }),
-                ));
-            }
-        };
-        let draft = '';
-        // ★ 切法 / 清洗口径跟推演那边**共用同一个函数**（`judge.js` 的 `splitStripTags` ✓）——
-        //   以前界面和推演各写一份正则 ⇒ 两边切法不一致，界面上会画出怪胶囊 ✗
-        const input = textInput('', (v) => { draft = v; }, { placeholder: '例如：thinking（回车即可添加）' });
-        const add = () => {
-            // ★★ 一次填好几个：顿号 / 逗号 / 分号 / 斜杠 / 空格 / 换行都当分隔符
-            //   （「？」里那句"一次填好几个的话隔开就行"就是这么承诺的 ⇒ 这里必须真认 ✓）
-            //   ⚠️ 以前是把**整串**当成一个名字 ⇒ `summary、scratchpad` 被拼成 `summaryscratchpad`，
-            //     画出一颗谁也看不懂的胶囊 ✗（比"没加进去"更像插件坏了）
-            const parts = splitStripTags(draft);
-            if (!parts.length) {
-                // ★★ **不许静默**：以前直接 `return` ⇒ 界面上一点反应都没有
-                //   （用户报的"回车不了、按了没反应、添加不了"就是这个 ✗）
-                //   ⚠️ 现在只拦"真的没法当标签名"的（光标点 / 光空格）：中文名是**能用**的 ✓
-                if (String(draft || '').trim()) {
-                    window.toastr?.warning?.('这个当不了标签名：名字里不能有尖括号和空格（那是标签语法本身），'
-                        + '而且至少要有一个字或数字。填 thinking 或 人物栏 都行');
+        const chipField = (label, key, placeholder, warn) => {
+            const chipHost = h('div', { class: 'bc-chip-list' });
+            const readList = () => String(s[key] || '').split(/[\n,，、;；/]+/).map((x) => x.trim()).filter(Boolean);
+            const paint = () => {
+                chipHost.textContent = '';
+                const names = readList();
+                // ⚠️ 空的时候**不留小灰字**（那一页有"小灰字总行数"的守卫 ⇒ 空状态靠输入框的
+                //   占位提示说清就够了 ✓）
+                if (!names.length) return;
+                for (const n of names) {
+                    chipHost.appendChild(h('span', { class: 'bc-chip' },
+                        h('span', { text: n }),
+                        h('span', {
+                            class: 'bc-chip-x', text: '✕', title: '删掉这个',
+                            onclick: () => {
+                                s[key] = readList().filter((x) => x !== n).join('\n');
+                                save();
+                                paint();
+                            },
+                        }),
+                    ));
                 }
-                return;
-            }
-            const names = readTags();
-            for (const p of parts) if (!names.includes(p)) names.push(p);
-            s.stripTags = names.join('\n');
-            save();
-            input.value = '';
-            draft = '';
-            paintTags();
+            };
+            let draft = '';
+            // ★ 切法 / 清洗口径跟推演那边**共用同一个函数**（`judge.js` 的 `splitStripTags` ✓）——
+            //   以前界面和推演各写一份正则 ⇒ 两边切法不一致，界面上会画出怪胶囊 ✗
+            const input = textInput('', (v) => { draft = v; }, { placeholder });
+            const add = () => {
+                // ★★ 一次填好几个：顿号 / 逗号 / 分号 / 斜杠 / 空格 / 换行都当分隔符
+                //   （「？」里那句"一次填好几个的话隔开就行"就是这么承诺的 ⇒ 这里必须真认 ✓）
+                const parts = splitStripTags(draft);
+                if (!parts.length) {
+                    // ★★ **不许静默**：以前直接 `return` ⇒ 界面上一点反应都没有
+                    //   （用户报的"回车不了、按了没反应、添加不了"就是这个 ✗）
+                    if (String(draft || '').trim()) window.toastr?.warning?.(warn);
+                    return;
+                }
+                const names = readList();
+                for (const p of parts) if (!names.includes(p)) names.push(p);
+                s[key] = names.join('\n');
+                save();
+                input.value = '';
+                draft = '';
+                paint();
+            };
+            // ⚠️ 输入法**组字中**那一下回车是"收字"，不是"提交" ⇒ 别拿去添加
+            input.addEventListener('keydown', (e) => {
+                if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+                add();
+            });
+            paint();
+            return field(label, h('div', {}, h('div', { class: 'bc-row' }, input, button('添加', add)), chipHost));
         };
-        // ⚠️ 输入法**组字中**那一下回车是"收字"，不是"提交" ⇒ 别拿去添加
-        //   （那时输入框里还是半截内容：真拿去加会加进一个错的，
-        //     而弹一句"只能用英文字母"更是误导 ⇒ 两种都不做，让输入法自己收完 ✓）
-        input.addEventListener('keydown', (e) => {
-            if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
-            add();
-        });
-        b.appendChild(field('推演前剥掉的标签（内置的会自动剥，这里加额外的）',
-            h('div', {}, h('div', { class: 'bc-row' }, input, button('添加', add)), chipHost)));
-        paintTags();
+        b.appendChild(chipField('推演前剥掉的标签（内置的会自动剥，这里加额外的）', 'stripTags',
+            '例如：thinking（回车即可添加）',
+            '这个当不了标签名：名字里不能有尖括号和空格（那是标签语法本身），'
+            + '而且至少要有一个字或数字。填 thinking 或 人物栏 都行'));
+        b.appendChild(chipField('不剥的关键词（整段带着这个词就不剥）', 'stripKeep',
+            '例如：king（回车即可添加）',
+            '这个当不了关键词：里面不能有尖括号和空格，而且至少要有一个字或数字。填 king 就够'));
         // ★★ 2026-11-01：变量块兼容剥离（开关默认关 ✓）
         b.appendChild(h('div', { class: 'bc-inline' },
             h('span', { class: 'bc-label', text: '剥掉变量更新块' }),

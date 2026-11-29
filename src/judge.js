@@ -54,6 +54,7 @@ import {
     inseminationElapsedForPrompt,
     inseminationGainOf,
     recentRiskForPrompt,
+    panelProfileForText,
     awarenessStateOf, awarenessReferenceForPrompt, awarenessTextOf,
     repairStaleSnapshotD5,
     syncEggStates,
@@ -1479,6 +1480,46 @@ export function stripTagNames() {
 }
 
 /**
+ * 「不剥的关键词」：整段里带这些词就不剥（网页注释 / 成对标签 / 变量更新块都算 ✓）。
+ *
+ * 用途：别的插件会往正文里写自己的标记（时间标之类），那些标记本来要被
+ *   「剥前的标签」顺手带走 ⇒ 玩家填一个关键词就把整段保下来。
+ * 口径：关键词看**整段**（标签名也算、不分大小写）⇒ 填 king 就同时盖住
+ *   `king-start` / `king-end` 两种写法和 `<king_end>` 这种标签名 ✓
+ * 边界：关键词前后不许紧贴别的字母数字（不然填 king 会连 thinking 一起保下来）✓
+ * 保护优先于一切剥离（内置名单、自定义标签、变量块）✓
+ */
+function stripKeepKeywords() {
+    try {
+        return splitStripTags(settings().stripKeep).map((x) => x.toLowerCase());
+    } catch { return []; }
+}
+
+/** 整段里有没有命中"不剥的关键词"（读不到设置就当没填 ✓）
+ *
+ * ★ 命中要求**前后不贴着别的字母数字**：不然填 king 会把 thinking 也保下来
+ *   （这个坑 2026-11-29 就撞过一次）⇒ 加边界以后 king 照样能盖住 `king-end`
+ *   （后面跟的是短横线），但不再误伤 thinking ✓
+ *   中文关键词不受影响：中文不是 a-z0-9，贴着也照样算命中 ✓
+ */
+function hitKeepKeyword(text) {
+    const t = String(text ?? '').toLowerCase();
+    if (!t) return false;
+    const glue = (ch) => /[a-z0-9]/.test(ch || '');
+    for (const k of stripKeepKeywords()) {
+        if (!k) continue;
+        let i = t.indexOf(k);
+        while (i >= 0) {
+            const before = i > 0 ? t[i - 1] : '';
+            const after = t[i + k.length] || '';
+            if (!glue(before) && !glue(after)) return true;
+            i = t.indexOf(k, i + 1);
+        }
+    }
+    return false;
+}
+
+/**
  * ★★ 2026-11-01（需求方：变量这一块和插件对不上，要一个能兼容剥离的开关）——
  *   角色卡 / 预设常把"变量更新"整段写在正文里（给酒馆的变量系统吃），
  *   推演（插件 API）看到只会把它当成正文 ⇒ 开关打开时整段剥掉。
@@ -1504,6 +1545,7 @@ export function stripVariableBlocks(text) {
     if (!t || !stripVarBlocksOn()) return t;
     return t.replace(/<([^\s<>/]+)(?:\s[^>]*)?>([\s\S]*?)<\/\1\s*>/g,
         (whole, name, body) => {
+            if (hitKeepKeyword(whole)) return whole;
             if (VAR_BLOCK_NAME_RE.test(name)) return '';
             if (VAR_BLOCK_BODY_RE.test(body)) return '';
             return whole;
@@ -1522,10 +1564,12 @@ export function stripDraftTags(text) {
     //   可**很多预设的思考/元信息就是用注释写的**（`<!-- thinking … -->` 之类），
     //   漏掉就会被原样喂进推演 ⇒ 现在一律剥 ✓
     //   为什么可以放心全剥：注释在酒馆里**本来就不显示**，正文里它不承载任何可见内容 ✓
-    t = t.replace(/<!--[\s\S]*?-->/g, '');
+    //   例外：「不剥的关键词」命中的注释整段留着（别的插件的标记靠它保命 ✓）
+    t = t.replace(/<!--[\s\S]*?-->/g, (whole) => (hitKeepKeyword(whole) ? whole : ''));
     for (const tag of stripTagNames()) {
         const esc = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        t = t.replace(new RegExp('<' + esc + '(?:\\s[^>]*)?>[\\s\\S]*?<\\/' + esc + '\\s*>', 'gi'), '');
+        t = t.replace(new RegExp('<' + esc + '(?:\\s[^>]*)?>[\\s\\S]*?<\\/' + esc + '\\s*>', 'gi'),
+            (whole) => (hitKeepKeyword(whole) ? whole : ''));
     }
     return t.trim();
 }
@@ -1608,6 +1652,19 @@ export function pickTranscriptFloors(chat, limit, includeUser, endFloor = null) 
 export function datesInText(txt) {
     const out = [];
     const s = String(txt || '');
+    // ★★ 有 `date=…` 字段就只认它（记忆插件那类时间标记）——
+    //   标在哪一行、排第几个都不影响，也不怕同一段里还写着旧事件日期 ✓
+    //   字段格式按常见的几种都认：年月日 / 斜杠 / 点，分隔的空白先去掉 ✓
+    const fieldRe = /\bdate\s*=\s*([0-9]{1,4}\s*[年/.\-]\s*[0-9]{1,2}\s*[月/.\-]\s*[0-9]{1,2}\s*日?)/gi;
+    let fm;
+    while ((fm = fieldRe.exec(s))) {
+        try {
+            const p = parseFictionDate(fm[1].replace(/\s+/g, ''));
+            if (p) out.push(formatFictionDate(p));
+        } catch { /* 认不出来就跳过 */ }
+    }
+    if (out.length) return out;
+    // 没有时间字段 ⇒ 退回老口径：正文里最后出现的那个日期
     const re = /(\d{1,4})\s*[年/.\-]\s*(\d{1,2})\s*[月/.\-]\s*(\d{1,2})\s*日?/g;
     let m;
     while ((m = re.exec(s))) {
@@ -2270,7 +2327,8 @@ export function refreshRaw(opts = {}) {
         } catch { /* 忽略 */ }
         const nm = displayName(t) || t.key;
         // ★ 拼面板文字之前把「当前时间」「近期风险」两半补上（只影响拼出来的这份，不改档案里的值 ✓）
-        const profileForText = { ...t.profile, minor: minorWithNow(t.profile.minor, t.key) };
+        //   「近期风险」那句里本人仍按身份锚 `{{user}}` 存着 ⇒ 这里统一换成真人设名 ✓
+        const profileForText = panelProfileForText({ ...t.profile, minor: minorWithNow(t.profile.minor, t.key) });
         t.raw = buildStatusProfile(nm, profileForText, t.period, { isPregnant: isPregnant(t) });
     }
     commit();

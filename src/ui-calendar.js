@@ -41,15 +41,16 @@ import {
     activeCalendar, normalizeCalendar, isGregorian, GREGORIAN,
     parseFictionDate, formatFictionDate, daysInMonthOf, monthLabelOf,
     nthWeekdayInMonth,
-    absDayOf, weekday0,
+    absDayOf, weekday0, addDays,
 } from './fiction-date.js';
 import { deviceDateKey } from './calendar-events.js';
 import {
     currentDate, calendarEventsForPanel, calendarEventsOn,
     calendarAlertsForPanel, timeUnitNow, dueMarksForPanel, mergeDueByDate,
     estrusMarksInMonth, targetList, trackModeOf, displayName, nextPeriodFactOf,
+    periodModeOf, cycleStartDateOf, pregnantNowOf, state,
 } from './store.js';
-import { holidayList, holidaysOn, lunarDatesOn, realEventsForPanel, realEventsOn, realAlertsToday, settings } from './settings.js';
+import { holidayList, holidaysOn, lunarDatesOn, realEventsForPanel, realEventsOn, realAlertsToday, settings, periodDaysOf, bodyCycleParamsOf, windowLastDayOf } from './settings.js';
 // ★ 农历（做通了 ✓）：节日表里 `lunar` 那条靠它算 ——
 //   `lunarOf()` 公历→农历、`lunarSpecMatches()` 比那格写法（含"闰月不算" / `MM-LAST` ✓）
 //   ⚠️ 它是**叶子**（不 import 任何东西 ✓）⇒ 不会造环 ✓
@@ -154,7 +155,7 @@ function dueLineText(g) {
 }
 
 /** 下半部分那一整块（哪一天 + 那天的几条 + 「加一条」✓） */
-function dayEditorHtml(dateStr, entries, unit, dueMarks, periodNotes) {
+function dayEditorHtml(dateStr, entries, unit, dueMarks, periodNotes, ovuNotes) {
     const rows = entries.map((e) => evRowHtml(e, unit)).join('');
     // ★ 全天 / 具体时间那两颗的位置：
     //   钟点是「不记钟点」时（出厂默认）那两颗压根不画 ⇒ 界面上找不到，也没有一个字说明为什么 ✗
@@ -179,6 +180,10 @@ function dayEditorHtml(dateStr, entries, unit, dueMarks, periodNotes) {
         //   （格子上只写「预计月经」四个字，两个人同一天就分不清了 ✓）
         + ((Array.isArray(periodNotes) && periodNotes.length)
             ? ('<div class="bc-cal-pernote">' + periodNotes.map(esc).join('　·　') + '</div>')
+            : '')
+        // ★ 2026-11-29：排卵日 / 受孕窗口也在这儿说清是谁、哪一段（格子上只有「排卵」两个字 ✓）
+        + ((Array.isArray(ovuNotes) && ovuNotes.length)
+            ? ('<div class="bc-cal-ovunote">' + ovuNotes.map(esc).join('　·　') + '</div>')
             : '')
         + '<div class="bc-cal-day-list">'
         +   (rows ? ('<div class="bc-cal-ev-list">' + rows + '</div>')
@@ -230,6 +235,36 @@ export function calendarViewHtml(opts = {}) {
     let m = Math.floor(Number(opts.m)) || (today ? today.m : 1);
     m = Math.min(nM, Math.max(1, m));
     if (y < 1) y = 1;
+
+    // ---- ★ 2026-11-29：「看谁」筛选 ----
+    //   多人时日历一下铺一堆色带，颜色只能说明"这是哪类"、说明不了"这是谁的" ✗
+    //   ⇒ 只画选中的那一个人的生理标记（经期 / 排卵 / 发情）；日程、节日、预产期不受影响
+    //   · `opts.who`：`null` / 不传 = 跟着面板当前查看的那个人；`'__all__'` = 全部；其余 = 那个对象的 key
+    //   · 名单＝正式档 ＋ 追发情期档（轻档不管 ✓），顺序跟面板左边切换条一致（都是 targetList ✓）
+    //   · 选中的那个人不在了（删档 / 降成轻档）⇒ 自动退回"全部"，别让日历空着
+    const whoOpt = (opts.who === undefined || opts.who === null) ? null : String(opts.who);
+    let whoList = [];
+    try {
+        if (inChat) {
+            whoList = targetList()
+                .filter((t) => t && t.present !== false && trackModeOf(t) !== 'light')
+                .map((t) => ({
+                    key: String(t.key),
+                    name: String(displayName(t) || t.name || '').trim() || '（没名字）',
+                    estrus: trackModeOf(t) === 'estrus',
+                }));
+        }
+    } catch { whoList = []; }
+    let whoKey = '';
+    if (whoOpt === null) {
+        let act = '';
+        try { act = String(state().active || ''); } catch { act = ''; }
+        if (whoList.some((x) => x.key === act)) whoKey = act;
+    } else if (whoOpt !== '__all__' && whoList.some((x) => x.key === whoOpt)) {
+        whoKey = whoOpt;
+    }
+    const whoOne = whoList.find((x) => x.key === whoKey) || null;
+    const whoLabel = whoOne ? whoOne.name : '全部';
 
     const days = daysInMonthOf(cal, y, m);
     const title = monthLabelOf(y, m, cal);
@@ -309,6 +344,7 @@ export function calendarViewHtml(opts = {}) {
         if (inChat && settings().estrusOn === true) {
             for (const t of targetList()) {
                 if (t && t.present === false) continue;
+                if (whoKey && String(t.key) !== whoKey) continue;
                 // ★ 2026-11-09（扫出来的）：退回「轻档」之后日历上还在标这个人的发情日 ——
                 //   轻档的定义是"只登记名字、什么都不追"；它的 `estrusAnchor` 为了以后升格不丢
                 //   所以留着了，但日历不该再把它当"正在追踪"的人标出来 ✗
@@ -323,36 +359,108 @@ export function calendarViewHtml(opts = {}) {
         }
     } catch { /* 读不到就不标，不影响日历本身 ✓ */ }
 
-    // ---- 预计下次月经（★ 2026-11-13，2.7 第二批）----
-    //   口径：跟状态摘要那一行**同一个数据源**（`nextPeriodFactOf`）——
-    //     · 规律档 ⇒ 一天（单点）
-    //     · 不规律档 / 自定义 ⇒ 一段时间（最早到最晚），日历上画成一条淡色带
+    // ---- 经期（★ 2026-11-29）：本周期这次 ＋ 下次预计 ----
+    //   口径：
+    //     · 本周期这次：从周期第 1 天起、按这个人的经期天数铺（跟面板「经期第几天」同一个起点）
+    //     · 下次预计：跟状态摘要那一行**同一个数据源**（`nextPeriodFactOf`）——
+    //       规律档 ⇒ 一天起算；不规律档 / 自定义 ⇒ 最早到最晚，整段铺到"最晚那天 ＋ 经期天数 − 1"
+    //     · 只标「这次 + 下次」，历史周期不往回补（往回推只能按平均长度估，不规律档会标出假日期 ✗）
     //   ⚠️ 只聊天里有；产后恢复那一段不算月经（`kind === 'recovery'` 跳过，那是恢复日 ✓）
     //   ⚠️ 不算日程：这是插件算出来的事实，不写进 calendarEvents ✓（跟预产期一个待遇）
     const periodSpans = [];
+    const ovuSpans = [];
     try {
         if (inChat) {
             for (const t of targetList()) {
                 if (!t || t.present === false) continue;
+                if (whoKey && String(t.key) !== whoKey) continue;
                 // 轻档 = 只登记名字、什么都不追 ⇒ 不标（跟发情日同一条口径 ✓）
                 if (trackModeOf(t) === 'light') continue;
+                const name = String(displayName(t) || t.name || '').trim() || '（没名字）';
+                let pregnant = false;
+                try { pregnant = pregnantNowOf(t.key); } catch { pregnant = false; }
+                let mode = 'cyclic';
+                try { mode = periodModeOf(t.key); } catch { mode = 'cyclic'; }
+                let pdays = 5;
+                try { pdays = Math.max(1, Math.round(Number(periodDaysOf(t.key)) || 5)); } catch { pdays = 5; }
+                // 本周期第 1 天（算不出来就不标；初始化不算上次经期 ✓）
+                let startAbs = null;
+                let startStr = '';
+                try {
+                    startStr = cycleStartDateOf(t.key);
+                    const sp = startStr ? parseFictionDate(startStr, cal) : null;
+                    if (sp) startAbs = absDayOf(sp.y, sp.m, sp.d, cal);
+                } catch { startAbs = null; startStr = ''; }
+
+                // ① 本周期这次经期
+                if (!pregnant && mode === 'normal' && Number.isFinite(startAbs)) {
+                    const endAbs = startAbs + pdays - 1;
+                    periodSpans.push({
+                        kind: 'now', name,
+                        fromAbs: startAbs, toAbs: endAbs,
+                        fromStr: startStr,
+                        toStr: (() => {
+                            try { return addDays(startStr, pdays - 1, cal) || startStr; } catch { return startStr; }
+                        })(),
+                    });
+                }
+
+                // ② 下次预计月经
                 let np = null;
                 try { np = nextPeriodFactOf(t.key); } catch { np = null; }
-                if (!np || np.kind === 'recovery') continue;
-                const a = parseFictionDate(np.date, cal);
-                if (!a) continue;
-                const b = (np.dateTo ? parseFictionDate(np.dateTo, cal) : null) || a;
-                const fromAbs = absDayOf(a.y, a.m, a.d, cal);
-                const toAbs = absDayOf(b.y, b.m, b.d, cal);
-                if (!Number.isFinite(fromAbs) || !Number.isFinite(toAbs)) continue;
-                periodSpans.push({
-                    name: String(displayName(t) || t.name || '').trim() || '（没名字）',
-                    fromAbs: Math.min(fromAbs, toAbs),
-                    toAbs: Math.max(fromAbs, toAbs),
-                    fromStr: String(np.date || ''),
-                    toStr: String(np.dateTo || np.date || ''),
-                    range: !!np.dateTo,
-                });
+                if (np && np.kind !== 'recovery') {
+                    const a = parseFictionDate(np.date, cal);
+                    if (a) {
+                        const latest = (np.dateTo ? parseFictionDate(np.dateTo, cal) : null) || a;
+                        const fromAbs = absDayOf(a.y, a.m, a.d, cal);
+                        const toAbs = absDayOf(latest.y, latest.m, latest.d, cal) + pdays - 1;
+                        if (Number.isFinite(fromAbs) && Number.isFinite(toAbs)) {
+                            periodSpans.push({
+                                kind: 'next', name,
+                                fromAbs: Math.min(fromAbs, toAbs),
+                                toAbs: Math.max(fromAbs, toAbs),
+                                fromStr: String(np.date || ''),
+                                toStr: (() => {
+                                    try { return addDays(String(np.dateTo || np.date || ''), pdays - 1, cal) || String(np.date || ''); } catch { return String(np.date || ''); }
+                                })(),
+                            });
+                        }
+                    }
+                }
+
+                // ③ 排卵日 ＋ 受孕窗口（青色）
+                //   ⚠️ 排卵日只从 `bodyCycleParamsOf` 取 —— 跟判定 / 面板同一个源，
+                //     日历不许另算一份（不然会出现「日历说 14、面板说 15」✗）
+                //   · 交配后排卵的族还没排卵 ⇒ ovu 是 null ⇒ 不标 ✓
+                //   · 怀孕 / 无月经 ⇒ 没有排卵日 ⇒ 不标 ✓
+                if (!pregnant && mode === 'normal' && Number.isFinite(startAbs)) {
+                    let ovu = NaN;
+                    try { ovu = Math.round(Number(bodyCycleParamsOf(t.key)?.ovu)); } catch { ovu = NaN; }
+                    if (Number.isFinite(ovu) && ovu >= 1) {
+                        let wl = ovu + 1;
+                        try {
+                            const w = Number(windowLastDayOf(t.key));
+                            if (Number.isFinite(w) && w >= ovu) wl = w;
+                        } catch { wl = ovu + 1; }
+                        const ovuAbs = startAbs + ovu - 1;
+                        const fromAbs = ovuAbs - 1;
+                        const toAbs = startAbs + wl - 1;
+                        if (toAbs >= fromAbs) {
+                            ovuSpans.push({
+                                name, ovuAbs, fromAbs, toAbs,
+                                ovuStr: (() => {
+                                    try { return addDays(startStr, ovu - 1, cal) || ''; } catch { return ''; }
+                                })(),
+                                fromStr: (() => {
+                                    try { return addDays(startStr, ovu - 2, cal) || ''; } catch { return ''; }
+                                })(),
+                                toStr: (() => {
+                                    try { return addDays(startStr, wl - 1, cal) || ''; } catch { return ''; }
+                                })(),
+                            });
+                        }
+                    }
+                }
             }
         }
     } catch { /* 读不到就不标，不影响日历本身 ✓ */ }
@@ -463,13 +571,18 @@ export function calendarViewHtml(opts = {}) {
         const dueList = dueByDay[d] || [];
         const due = dueList.length ? dueList[0] : null;
         const heat = !!estrusByDay[d];
-        // ★ 2026-11-13（2.7 第二批）：这一天落在谁的预计月经里
-        const absD = periodSpans.length ? absDayOf(y, m, d, cal) : 0;
+        // ★ 2026-11-29：这一天落在谁的经期（本次 / 下次预计）里、谁的受孕窗口里
+        const absD = (periodSpans.length || ovuSpans.length) ? absDayOf(y, m, d, cal) : 0;
         const perHits = periodSpans.length
             ? periodSpans.filter((sp) => absD >= sp.fromAbs && absD <= sp.toAbs)
             : [];
+        const ovuHits = ovuSpans.length
+            ? ovuSpans.filter((sp) => absD >= sp.fromAbs && absD <= sp.toAbs)
+            : [];
+        const ovuDay = ovuSpans.filter((sp) => absD === sp.ovuAbs);
         const perStart = perHits.some((sp) => absD === sp.fromAbs);
         const perEnd = perHits.some((sp) => absD === sp.toAbs);
+        const nowStart = perHits.some((sp) => sp.kind === 'now' && absD === sp.fromAbs);
         const tips = [];
         if (card) tips.push(String(card.title || ''));
         if (due) {
@@ -478,7 +591,13 @@ export function calendarViewHtml(opts = {}) {
         }
         if (heat) tips.push('发情日：' + (estrusByDay[d] || []).join('、'));
         for (const sp of perHits) {
-            tips.push('预计月经：' + sp.name + (sp.range ? ('（' + sp.fromStr + ' 到 ' + sp.toStr + '）') : ('（' + sp.fromStr + '）')));
+            tips.push((sp.kind === 'now' ? '本次经期：' : '预计月经：') + sp.name
+                + '（' + sp.fromStr + (sp.toStr && sp.toStr !== sp.fromStr ? (' 到 ' + sp.toStr) : '') + '）');
+        }
+        for (const sp of ovuHits) {
+            // 排卵日那天写一句就够；窗口的其余两天写窗口区间（不然不知道窗口什么时候结束 ✓）
+            if (ovuDay.includes(sp)) tips.push('排卵日：' + sp.name);
+            else tips.push('受孕窗口：' + sp.name + '（' + sp.fromStr + ' 到 ' + sp.toStr + '）');
         }
         if (!tips.length) tips.push('点一下在下面写日程');
         const cls = 'bc-cal-cell'
@@ -487,6 +606,8 @@ export function calendarViewHtml(opts = {}) {
             + (due ? ' bc-cal-hasdue' : '')
             + (heat ? ' bc-cal-hasheat' : '')
             + (perHits.length ? ' bc-cal-hasperiod' : '')
+            + (ovuHits.length ? ' bc-cal-ovuwin' : '')
+            + (ovuDay.length ? ' bc-cal-hasovu' : '')
             + (perStart ? ' bc-cal-perstart' : '')
             + (perEnd ? ' bc-cal-perend' : '')
             + (isSel ? ' bc-cal-sel' : '');
@@ -497,11 +618,14 @@ export function calendarViewHtml(opts = {}) {
             + (hol ? '<div class="bc-cal-h">' + esc(hol) + '</div>' : '')
             + (due ? '<div class="bc-cal-due">' + (due.egg ? '破壳' : '预产期') + (dueList.length > 1 ? (' ' + dueList.length + ' 胎') : '') + '</div>' : '')
             + (heat ? '<div class="bc-cal-heat">发情</div>' : '')
-            // ★ 只在**这一段的第一天**写两个字「预计」（中间那些天只留淡色带，不然格子挤爆 ✓）
-            //   ⚠️ 为什么不写「预计月经」四个字：格子内宽 37px（320 宽时 31px），
+            // ★ 只在**这段经期的第一天**写两个字（本次写「经期」、下次写「预计」；
+            //   中间那些天只留淡色带，不然格子挤爆 ✓）
+            //   ⚠️ 为什么不全写「预计月经」四个字：格子内宽 37px（320 宽时 31px），
             //      9.5px 的四个字放不下、会变成「预计…」（需求方手机上就是那样 ✗）；
-            //      两个字放得下，全称在脚下那行与点开那一天的下半部分里 ✓
-            + (perStart ? '<div class="bc-cal-per">预计</div>' : '')
+            //      两个字放得下，全称在提示里与点开那一天的下半部分里 ✓
+            + (perStart ? '<div class="bc-cal-per">' + (nowStart ? '经期' : '预计') + '</div>' : '')
+            // ★ 排卵日那一格写「排卵」（窗口那两天不写，靠淡色带与提示 ✓）
+            + (ovuDay.length ? '<div class="bc-cal-ovu">排卵</div>' : '')
             + (card ? '<div class="bc-cal-n">' + esc(String(card.label || '').slice(0, 6)) + '</div>' : '')
             + '</div>';
     }
@@ -583,14 +707,28 @@ export function calendarViewHtml(opts = {}) {
     //   ③ 「不跟聊天走」是内部行话，还裹在括号里 ✗
     //   ⇒ 脚注现在只回答"这是哪个日历"（两份各有一个名字 ✓）；"存在哪 / 备份带不走"交给「？」✓
     const foot = inChat
-        ? '<div class="bc-cal-foot">剧情日历：点一个日子就能在下面写日程，有日程的日子圈红圈；粉色的日子是预计的月经（不规律的那几天会连成一段）</div>'
+        ? '<div class="bc-cal-foot">剧情日历：点一个日子就能在下面写日程，有日程的日子圈红圈；粉色是经期（这次和预计的下次），青色是排卵日与受孕窗口</div>'
         : '<div class="bc-cal-foot">这是现实日历：按这台设备的今天算，跟剧情日程分开记</div>';
 
     // ★ 跨月：把「前一个 / 这个 / 后一个」连起来（**借一次单月渲染、递归调自己** ✓
     //   免得把那一大段网格代码抄第二遍 ✗ —— 两份迟早走样 ✓）
     const monthGrid = (yy, mm) => calendarViewHtml({
-        inChat, y: yy, m: mm, mode: 'default', _bare: true, _noSel: true,
+        inChat, y: yy, m: mm, mode: 'default', _bare: true, _noSel: true, who: whoOpt,
     });
+
+    // ★ 「看谁」那一行：只有 2 个人以上才出现（一个人时全部＝这个人，留着只是占地方 ✓）
+    //   用 <details> 做展开（面板里零 JS，点开点合都不用到外壳走一圈 ✓）
+    const whoRow = (inChat && whoList.length > 1)
+        ? '<div class="bc-cal-whobar"><details class="bc-cal-who">'
+            + '<summary>看谁：' + esc(whoLabel) + '</summary>'
+            + '<div class="bc-cal-who-list">'
+            + '<div class="bc-cal-who-pill' + (whoOne ? '' : ' on') + '" data-cal-who="__all__">全部</div>'
+            + whoList.map((x) => '<div class="bc-cal-who-pill' + (x.key === whoKey ? ' on' : '') + '" data-cal-who="' + esc(x.key) + '">'
+                + esc(x.name)
+                + (x.estrus ? '<span class="bc-cal-who-tag">发情</span>' : '')
+                + '</div>').join('')
+            + '</div></details></div>'
+        : '';
 
     if (bare) {
         return { html: gridHtml, title, y, m, days, months: nM, inChat, mode, sel };
@@ -614,7 +752,7 @@ export function calendarViewHtml(opts = {}) {
         }
         // ⚠️ 跨月**不铺下半部分**（日程的东西刚好可以塞进默认的下半部分，跨月的就不塞了 ✓）
         return {
-            html: '<div class="bc-cal-wrap">' + banner + head
+            html: '<div class="bc-cal-wrap">' + banner + head + whoRow
                 + '<div class="bc-cal-scroll">' + secs + '</div>' + foot + '</div>',
             y, m, months: nM, inChat, mode, sel,
         };
@@ -622,7 +760,7 @@ export function calendarViewHtml(opts = {}) {
 
     // ★ 下半部分：点中的那一天就地编辑（**只在默认视图** ✓）
     //   聊天里 = 这个故事那份日程；非聊天 = 现实日历那份（存全局，按设备日期 ✓）
-    /** 这一天落在谁的预计月经里（下半部分那行用；跟格子上是同一份数据 ✓） */
+    /** 这一天落在谁的经期 / 受孕窗口里（下半部分那行用；跟格子上是同一份数据 ✓） */
     const periodNotesOf = (selObj) => {
         if (!selObj || !periodSpans.length) return [];
         let absD = 0;
@@ -630,14 +768,27 @@ export function calendarViewHtml(opts = {}) {
         if (!Number.isFinite(absD) || !absD) return [];
         return periodSpans
             .filter((sp) => absD >= sp.fromAbs && absD <= sp.toAbs)
-            .map((sp) => '预计月经：' + sp.name + (sp.range ? ('（' + sp.fromStr + ' 到 ' + sp.toStr + '）') : ('（' + sp.fromStr + '）')));
+            .map((sp) => (sp.kind === 'now' ? '本次经期：' : '预计月经：') + sp.name
+                + (sp.toStr && sp.toStr !== sp.fromStr ? ('（' + sp.fromStr + ' 到 ' + sp.toStr + '）') : ('（' + sp.fromStr + '）')));
+    };
+    const ovuNotesOf = (selObj) => {
+        if (!selObj || !ovuSpans.length) return [];
+        let absD = 0;
+        try { absD = absDayOf(selObj.y, selObj.m, selObj.d, cal); } catch { absD = 0; }
+        if (!Number.isFinite(absD) || !absD) return [];
+        return ovuSpans
+            .filter((sp) => absD >= sp.fromAbs && absD <= sp.toAbs)
+            .map((sp) => (absD === sp.ovuAbs ? '排卵日：' : '受孕窗口：') + sp.name
+                + (absD === sp.ovuAbs
+                    ? ('（窗口 ' + sp.fromStr + ' 到 ' + sp.toStr + '）')
+                    : ('（' + sp.fromStr + ' 到 ' + sp.toStr + '）')));
     };
     let dayBox = '';
     if (sel) {
         if (inChat) {
             const selDate = formatFictionDate(sel, cal);
             if (selDate) {
-                dayBox = dayEditorHtml(selDate, calendarEventsOn(selDate), timeUnitNow(), dueByDay[sel.d] || [], periodNotesOf(sel));
+                dayBox = dayEditorHtml(selDate, calendarEventsOn(selDate), timeUnitNow(), dueByDay[sel.d] || [], periodNotesOf(sel), ovuNotesOf(sel));
             }
         } else {
             dayBox = realDayEditorHtml(deviceDateKey(sel.y, sel.m, sel.d));
@@ -645,7 +796,7 @@ export function calendarViewHtml(opts = {}) {
     }
 
     return {
-        html: '<div class="bc-cal-wrap">' + banner + head + gridHtml + dayBox + foot + '</div>',
+        html: '<div class="bc-cal-wrap">' + banner + head + whoRow + gridHtml + dayBox + foot + '</div>',
         y, m, months: nM, inChat, mode, sel,
     };
 }

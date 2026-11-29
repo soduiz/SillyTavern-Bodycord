@@ -1055,7 +1055,7 @@ export function clearPeriodOff(key) {
     // 面板读的是 `t.raw`（推演那一步拼好的文字）⇒ 清完要当场重拼一次，
     //   否则面板再推一次还是旧那行（点「清除」看起来没反应 ✗）
     try {
-        t.raw = buildStatusProfile(displayName(t) || t.key, t.profile || {}, t.period, {
+        t.raw = buildStatusProfile(displayName(t) || t.key, panelProfileForText(t.profile || {}), t.period, {
             isPregnant: String(t.vars?.Is_Pregnant ?? '').trim().toLowerCase() === 'true',
         });
     } catch { /* 拼不出来就等下一轮推演重建 */ }
@@ -1462,6 +1462,50 @@ export function userLabel() {
         if (n && !n.includes('{{')) return n;
     } catch { /* 忽略 */ }
     return '你自己';
+}
+
+/**
+ * 只把 `{{user}}` 这一个宏换成真人设名（别的宏一个字都不碰）。
+ * 推演契约里玩家本人写 `{{user}}` 当身份锚；这串东西流进面板文字时不能原样印出去 ✗
+ */
+export function userMacroToName(text) {
+    const s = String(text ?? '');
+    if (s.indexOf('{{') < 0 || !/\{\{\s*user\s*\}\}/i.test(s)) return s;
+    return s.replace(/\{\{\s*user\s*\}\}/gi, () => userLabel());
+}
+
+/**
+ * 面板文字全部是给人看的 ⇒ 拼之前先把身份锚 `{{user}}` 换成真人设名。
+ * ⚠️ 只用于**拼出来那份**（`t.raw`）；档案里存的原文一个字不动（推演侧还要拿它当锚 ✓）
+ */
+export function panelProfileForText(profile) {
+    const src = (profile && typeof profile === 'object') ? profile : {};
+    const out = { ...src };
+    for (const k of Object.keys(out)) {
+        if (typeof out[k] === 'string') out[k] = userMacroToName(out[k]);
+    }
+    return out;
+}
+
+/**
+ * 「致孕方 / 行为方」这类**自由文本名字**在界面上怎么显示。
+ *
+ * 推演契约里玩家本人一律写 `{{user}}`（那是身份锚，方便对回自己的档案 ✓），
+ *   账本也照原样存着；可这串东西直接印到面板上就变成一个宏 `{{user}}` ✗。
+ * ⇒ 显示前走这里：能替换的替换成真人设名，替换不掉（拿不到人设名）就退回「你自己」✓
+ *
+ * @param {string} raw 账本里存的名字
+ * @param {string} fallback 空名字时显示什么（不传 = 空串，调用方自己决定要不要藏）
+ */
+export function actorLabel(raw, fallback = '') {
+    const s = String(raw ?? '').trim();
+    if (!s) return fallback;
+    let out = s;
+    try { out = String(substitute(s) || s).trim(); } catch { out = s; }
+    out = userMacroToName(out);
+    if (!out) out = s;
+    if (/\{\{\s*user\s*\}\}/i.test(out)) return userLabel();
+    return out;
 }
 
 /**
@@ -7827,7 +7871,8 @@ export function recentRiskForPrompt(targetKey = null) {
         }
         if (!bits.length) bits.push(`第${last.round ?? '?'}轮`);
         // 谁 + 什么情境（情境读不出就按账本里最常见的"内射"）
-        const who = String(last.by || '').trim();
+        // ★ 账本里本人存的是身份锚 `{{user}}` ⇒ 印到面板上要换成真人设名（见 actorLabel ✓）
+        const who = actorLabel(last.by);
         const whoOk = !!who && !/^(未知|未标注|unknown)$/i.test(who);
         const act = guardWordOf(last.protection || last.note || '内射') || '内射';
         if (whoOk) bits.push(who);
@@ -12505,7 +12550,7 @@ export function childrenForPanel(key) {
             named: !!String(x.name || '').trim(),
             sex: x.sex || '',
             race: x.race || '',
-            other: x.other || '',
+            other: actorLabel(x.other),
             heritage: x.heritage || '',
             talent: x.talent || '',
             strength: x.strength || '',
@@ -12997,14 +13042,16 @@ export function conceptionForPanel(key) {
             ? locks.filter((x) => (Number(x?.child) || 1) === 1).slice(0, 1)
             : locks
         ).map((x) => ({
-            child: x.child, impregnator: x.impregnator, roll: x.roll?.value ?? null,
+            child: x.child, impregnator: actorLabel(x.impregnator), roll: x.roll?.value ?? null,
         })),
         // 内射记录本来每条就带 target ✓ ⇒ 只给这个对象的 ✓
         insems: listInseminations()
             .filter((x) => !want || String(x.target || '') === String(want))
             .map((x) => ({
                 target: x.target || '',
-                round: x.round, sub: x.sub, by: x.by, roll: x.roll, note: x.note,
+                round: x.round, sub: x.sub,
+                // ★ 账本里本人存的是 `{{user}}` 这个身份锚 ⇒ 面板上要换成真人设名 ✓
+                by: actorLabel(x.by), roll: x.roll, note: x.note,
                 // ★ 当前判定失败 ⇒ 一条「中招」都不该显示（旧标记可能是上一次判定留下的）
                 //   只有当前判定成功时才信这些标记 ✓
                 conceived: (j && j.passed === true) ? !!x.conceived : false,
@@ -13052,9 +13099,9 @@ export function conceptionForPanel(key) {
                 at: x.at || 0,
                 reason: x.reason || '',
                 mode: x.mode || '',
-                locks: (x.locks || []).map((y) => ({ child: y.child, impregnator: y.impregnator, roll: y.roll?.value ?? null })),
+                locks: (x.locks || []).map((y) => ({ child: y.child, impregnator: actorLabel(y.impregnator), roll: y.roll?.value ?? null })),
                 count: (x.insems || []).length,
-                conceived: (x.insems || []).filter((y) => y.conceived).map((y) => y.by),
+                conceived: (x.insems || []).filter((y) => y.conceived).map((y) => actorLabel(y.by)),
                 // 分娩 / 妊娠终止那一刻收进来的胎儿原文（其余结算为空串 ✓）
                 fetus: String(x.fetus || ''),
             })),
@@ -13538,7 +13585,8 @@ export function contactsForPanel(key, more = null) {
             const sorted = g.items.slice().sort((a, b) => whenSortKey(a) - whenSortKey(b));
             // ★ 全部给出去，**显示多少由面板自己控制**（默认 20；展开/收起都在面板里完成，
             //   不再让外壳按页重推 —— 上一次「收起」就是死在这条来回推数据的路上 ✗）
-            return { ...g, items: sorted };
+            // ★ 名字可能是账本里的身份锚 `{{user}}` ⇒ 给面板之前换成真人设名 ✓
+            return { ...g, name: actorLabel(g.name), items: sorted };
         })
         .sort((a, b) => {
             const la = a.items[a.items.length - 1]?.at || 0;

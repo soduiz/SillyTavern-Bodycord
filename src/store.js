@@ -5573,6 +5573,21 @@ function _voidImplantOutcomes(keys) {
 }
 
 /**
+ * ★ 角色档案层（2026-12-04 反馈）—— 玩家亲手给这个角色定的东西，不是这一楼算出来的账。
+ *
+ * `applyStateData()` 是**整份套用**（检查点 / 候选记录 / 时光机都走它），会把 `targets`
+ *   换成旧记录 ⇒ 下面这几样如果只在记录之后才写进去，就被静默抹掉了：
+ *   · `codexId` / `codexOverride`：绑的图鉴条目、单独调过的数值
+ *   · `raceSet` / `raceManual`：面板上「这个角色的种族」与"玩家动过"标记
+ *   · `bodyLock`：四态锁定（能不能怀孕 / 能不能让别人怀孕 / 是不是人外 / 能不能怀上人外）
+ * 症状：确认完种族，推演一次又显示「种族待确认」，刚锁好的几格也回到未填。
+ *
+ * ⚠️ 只收**纯玩家写入**的字段。`patches` / `ident` 里混着推演与插件写的内容，
+ *   整份保留会让该跟着剧情退回去的账退不掉 ⇒ 不放进这里。
+ */
+const TARGET_SETTING_FIELDS = ['bodyLock', 'codexId', 'codexOverride', 'raceSet', 'raceManual'];
+
+/**
  * 就地套用一份记录。
  * ⚠️ **不换掉整个状态对象** —— 别处（面板 / 监听器）可能正握着它的引用 ✓
  * ⚠️ 快照 / 检查点 / 候选记录 / 回滚点这几样**不动**：它们是"书架"，不是"内容" ✓
@@ -5588,6 +5603,23 @@ function _voidImplantOutcomes(keys) {
  */
 function applyStateData(data) {
     const s = state();
+    // ★ 换 targets 之前先把「角色档案层」抄下来（见 TARGET_SETTING_FIELDS 的说明）
+    const keepSettings = (() => {
+        const out = { targets: {}, tempRaces: null, ok: false };
+        try {
+            for (const [k, t] of Object.entries(s.targets || {})) {
+                const one = {};
+                for (const f of TARGET_SETTING_FIELDS) {
+                    if (t && t[f] !== undefined) one[f] = JSON.parse(JSON.stringify(t[f]));
+                }
+                out.targets[k] = one;
+            }
+            out.tempRaces = (s.tempRaces && typeof s.tempRaces === 'object')
+                ? JSON.parse(JSON.stringify(s.tempRaces)) : null;
+            out.ok = true;
+        } catch { /* 抄不到就按旧行为走 */ }
+        return out;
+    })();
     const hold = s.conceiveHold === true;
     // 冻结期才需要抓现场（恢复很频繁，别让正常路径多付一份深拷贝）
     const pre = hold ? {
@@ -5633,6 +5665,22 @@ function applyStateData(data) {
                     + (voided ? '，着床结果撤了 ' + voided + ' 条（到日子重新掷）' : ''));
             } catch { /* 记不上不影响恢复 */ }
         }
+    }
+    // ★ 角色档案层套回去：现在没填的字段要**删掉**，
+    //   不然旧记录里的值会复活（主动解绑 / 清空之后回滚又长回来 ✗）
+    if (keepSettings.ok) {
+        try {
+            for (const [k, one] of Object.entries(keepSettings.targets)) {
+                const t = s.targets?.[k];
+                if (!t) continue;             // 对象本身不在这份记录里 ⇒ 不复活（那是另一件事）
+                for (const f of TARGET_SETTING_FIELDS) {
+                    if (one[f] === undefined) delete t[f];
+                    else t[f] = JSON.parse(JSON.stringify(one[f]));
+                }
+            }
+            if (keepSettings.tempRaces) s.tempRaces = keepSettings.tempRaces;
+            else delete s.tempRaces;
+        } catch { /* 套不回去也不影响主流程 */ }
     }
     commit();
 }

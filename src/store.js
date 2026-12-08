@@ -2375,8 +2375,8 @@ export function upsertTargetResult(res, opts = {}) {
                 .replace(/(?:\s*·\s*){2,}/g, ' · ')
                 .replace(/[\s，,、。；;·]+$/g, '')
                 .trim();
-            if (!t.profile || typeof t.profile !== 'object') t.profile = {};
-            t.profile.d6 = buildFetus(h ? (h + ' · ' + note) : note, f0.kids);
+            // ★ 2026-12-08：概述头由分组生成（几胎 / 同卵），这里只换生长那一句 ✓
+            writeFetusOf(key, h ? (h + ' · ' + note) : note, f0.kids);
         }
         if (t.profile && typeof t.profile === 'object') delete t.profile.fetus_note;
     } catch { /* 合并失败不影响主流程 */ }
@@ -6078,42 +6078,45 @@ export function healConceiveHold() {
  * @returns {number} 修了几处
  */
 /**
- * ★ 2026-10-23（需求方：只是改了性别，插件应该继续接管）——
- *   d6 是**插件管的字段**：玩家改 d6 时，把里面写的性别同步回 `fetusPlan`，
- *   然后**不冻结 d6** —— 插件下一轮照常重写（头、性别、致孕方），
- *   玩家写的种族 / 发育描述 / 孕期这些**素材**仍会被 `applyFetusPlanOf` 读出来保留 ✓
- *   ⚠️ 胎数对不上 / 性别读不出 ⇒ 不动（那种是手造胎儿，按老规矩留着）✓
+ * ★ 2026-10-23 / 2026-12-08 改：玩家改「数据项六」之后，把**数量 / 性别 / 分组**收进判定，
+ *   然后**不冻结**那一格（判定已经锁住内容，插件下一轮照常维护头与生长句 ✓）。
+ *   · 还没判过的（中途换插件的老档）⇒ 当场建一份判定，**不重掷**；
+ *   · 已经判过的 ⇒ 同步改过的性别 / 数量。
+ *   ⚠️ 没怀孕 / 一个孩子都没写 ⇒ 不动 ✓
  */
 export function syncPlanSexesFromD6() {
     let n = 0;
     try {
         for (const t of targetList()) {
             const key = t?.key;
-            const plan = t?.fetusPlan;
-            if (!key || !plan || !(Number(plan.count) >= 1)) continue;
-            if (!isProfileFieldFixed(key, 'd6')) continue;
-            const f = parseFetus(t.profile?.d6 || '');
-            const kids = Array.isArray(f.kids) ? f.kids : [];
-            if (kids.length !== Number(plan.count)) continue;       // 胎数对不上 ⇒ 手造的，别碰
-            const sexes = kids.map((x) => {
-                const s = String(x?.sex || '').trim();
-                if (/^(雄|男)/.test(s)) return '男';
-                if (/^(雌|女)/.test(s)) return '女';
-                return '';
-            });
-            if (sexes.some((x) => !x)) continue;
-            plan.sexes = sexes;
-            // ★ 交回插件：d6 不再冻结（下一轮/下面这句就按 plan 重写头、性别、致孕方 ✓）
-            try { clearProfileFix(key, 'd6', { silent: true }); } catch { /* 忽略 */ }
-            try { applyFetusPlanOf(key); } catch { /* 写不进去也不影响 plan ✓ */ }
-            n++;
+            if (!key) continue;
+            try {
+                const made = adoptFetusFromD6(key);
+                const synced = syncedFetusInPlan(key);
+                if (made || synced) n++;
+            } catch { /* 单个失败不影响别人 */ }
         }
-        if (n) {
-            commit();
-            console.log('[Bodycord] 手改的 d6 已同步性别并交回插件：' + n + ' 个对象');
-        }
-    } catch (e) { console.warn('[Bodycord] 从 d6 同步胎性别失败', e); }
+        if (n) console.log('[Bodycord] 手填的胎儿已收进判定（不重掷）：' + n + ' 个对象');
+    } catch (e) { console.warn('[Bodycord] 从 d6 同步胎数 / 性别失败', e); }
     return n;
+}
+
+/** 判定已存在时的同步（内部用；不重掷、不动内容 ✓） */
+function syncedFetusInPlan(key) {
+    try {
+        const t = state().targets?.[key];
+        if (!t || !fetusPlanOf(key)) return false;
+        if (String(t?.vars?.Is_Pregnant ?? '').toLowerCase() !== 'true') return false;
+        const fixed = isProfileFieldFixed(key, 'd6');
+        const changed = syncFetusFromD6(key);
+        // 判定已经锁住内容 ⇒ 手改冻结可以撤掉（不然生长句不再更新 ✓）
+        if (fixed) { try { clearProfileFix(key, 'd6', { silent: true }); } catch { /* 忽略 */ } }
+        if (changed || fixed) {
+            // ★ 改完当场按判定重写那一格（外面看得到反馈，不用等下轮推演 ✓）
+            try { applyFetusPlanOf(key); } catch { /* 忽略 */ }
+        }
+        return changed || fixed;
+    } catch { return false; }
 }
 
 /**
@@ -8691,22 +8694,259 @@ export function setFetusPlanOf(key, plan) {
     return true;
 }
 
+/** 这一胎「数据项六」里有几个孩子（按行数数，不看判定 ✓） */
+function fetusRowCountOf(key) {
+    try { return (parseFetus(state().targets?.[String(key || '')]?.profile?.d6 || '').kids || []).length; }
+    catch { return 0; }
+}
+
 /**
- * ★ 这一胎是不是同卵 —— 判据两处，任一成立即算：
- *   ① 插件判出来那份（`fetusPlan.sameOvum`）
- *   ② d6 概述里写着「（同卵）」：**玩家自己手改过那一格时以文字为准** ✓
- *      （手改锁之后插件不再改写 d6 ⇒ 那段文字就是事实源；不然会出现
- *        "面板概述写着同卵、致孕方那格却列着两个人"这种自相矛盾 ✗ 玩家明确交代过不可能异父）
- *   ⚠️ 单胎写「（同卵）」算乱写，不当真（只有 ≥ 2 胎才算 ✓）
+ * 把「同一组」整理成**覆盖全部孩子**的分组（单人组也列上，`same:false`）。
+ * 规则：每人只能进一组；不足两个人的组不算组；越界下标丢掉；按组里最前面的孩子排序。
+ */
+export function canonicalFetusGroups(groupsIn, n) {
+    const total = Math.max(0, Math.floor(Number(n) || 0));
+    const used = new Set();
+    const same = [];
+    for (const g of Array.isArray(groupsIn) ? groupsIn : []) {
+        const ks = (Array.isArray(g?.kids) ? g.kids : (Array.isArray(g) ? g : []))
+            .map(Number)
+            .filter((i) => Number.isInteger(i) && i >= 0 && i < total && !used.has(i));
+        if (ks.length < 2) continue;
+        ks.sort((a, b) => a - b);
+        ks.forEach((i) => used.add(i));
+        same.push({ kids: ks, same: true });
+    }
+    same.sort((a, b) => a.kids[0] - b.kids[0]);
+    const out = same.slice();
+    for (let i = 0; i < total; i++) if (!used.has(i)) out.push({ kids: [i], same: false });
+    out.sort((a, b) => a.kids[0] - b.kids[0]);
+    return out;
+}
+
+/**
+ * 从「数据项六」概述文字里认分组 —— **只在老档迁移时读这一次**。
+ * 认三种写法：`（同卵）`、`同卵：子1、子2；异卵：子3`、`同卵 子1、子2 ＋ 同卵 子3、子4`
+ * 认不出 ⇒ 空数组（＝各自单独）。
+ */
+export function fetusGroupsFromText(d6, n) {
+    const s = String(d6 || '');
+    const total = Math.max(0, Math.floor(Number(n) || 0));
+    if (total < 2) return [];
+    if (/（同卵）/.test(s)) return [{ kids: Array.from({ length: total }, (_, i) => i), same: true }];
+    const out = [];
+    const seg = /同卵\s*(?:[:：]\s*)?([^）)＋+；;，,\n]*)/g;
+    let m;
+    while ((m = seg.exec(s))) {
+        const idx = [];
+        const re = /子\s*(\d+)/g;
+        let x;
+        while ((x = re.exec(m[1]))) idx.push(Number(x[1]) - 1);
+        const ks = [...new Set(idx)].filter((i) => i >= 0 && i < total).sort((a, b) => a - b);
+        if (ks.length >= 2) out.push({ kids: ks, same: true });
+    }
+    const uniq = [];
+    const seen = new Set();
+    for (const g of out) {
+        const sig = g.kids.join(',');
+        if (seen.has(sig)) continue;
+        seen.add(sig);
+        uniq.push(g);
+    }
+    return uniq;
+}
+
+/** 这一胎的分组（完整覆盖）。判定记录里没有 ⇒ 拿文字兜一次（迁移前的老档 ✓） */
+export function fetusGroupsOf(key) {
+    const k = String(key || '');
+    const n = fetusRowCountOf(k);
+    if (!(n >= 2)) return [];
+    const plan = fetusPlanOf(k);
+    if (plan && Array.isArray(plan.groups) && plan.groups.length) {
+        return canonicalFetusGroups(plan.groups, n);
+    }
+    return canonicalFetusGroups(fetusGroupsFromText(state().targets?.[k]?.profile?.d6, n), n);
+}
+
+/**
+ * ★ 这一胎是不是「整胎同卵」—— 只认判定记录里的分组，**不再看概述文字**。
+ *   （文字是渲染出来的，玩家改不动它；只有判定说话 ✓）
+ *   ⚠️ 单胎写「同卵」不算（只有 ≥ 2 胎、且全部在同一组才算 ✓）
  */
 export function sameOvumOf(key) {
     try {
-        if (fetusPlanOf(key)?.sameOvum === true) return true;
-        const raw = String(state().targets?.[String(key || '')]?.profile?.d6 || '');
-        if (!raw.includes('（同卵）')) return false;
-        return (parseFetus(raw).kids || []).length >= 2;
+        const plan = fetusPlanOf(key);
+        if (!plan) return false;
+        const n = Math.max(0, Number(plan.count) || fetusRowCountOf(key));
+        if (n < 2) return false;
+        if (plan.sameOvum === true) return true;
+        const gs = fetusGroupsOf(key).filter((g) => g.same && (g.kids || []).length === n);
+        return gs.length > 0;
     } catch { return false; }
 }
+
+/**
+ * ★★ 2026-12-08：**玩家自己填的那一胎，先收成判定**（一个骰子都不掷）。
+ *
+ * 病根：插件防重掷靠的是「这一胎判过了」那份记录；手填的内容只住在那格文字里，
+ *   插件从来没把它当判定 ⇒ 一点「交回插件」就按族的分档重掷胎数和性别，
+ *   双胎男会被改成单胎男 / 单胎女。
+ *
+ * 这里做的：按文字里现有的「子N」建一份判定（几个、各自性别、分组），
+ *   并把那一格的手改冻结撤掉 —— 判定已经锁住内容，不需要再靠冻结保命
+ *   （冻结还在的话，连模型写的那句生长情况都会被盖回旧值）。
+ *
+ * @returns {boolean} 建了没有（已经不是"没判过"、没怀孕、没写孩子 ⇒ false）
+ */
+export function adoptFetusFromD6(key) {
+    try {
+        const k = String(key || '');
+        const t = state().targets?.[k];
+        if (!t) return false;
+        if (String(t?.vars?.Is_Pregnant ?? '').toLowerCase() !== 'true') return false;
+        if (fetusPlanOf(k)) return false;
+        // ★ 外部植入（触手 / 寄生体塞卵那种）的枚数是剧情给的、会再变，不在这里锁死 ✓
+        try { if (implantDateOf(k)) return false; } catch { /* 读不到就照常 */ }
+        const kids = parseFetus(t?.profile?.d6 || '').kids || [];
+        if (!kids.length) return false;
+        const n = kids.length;
+        const groups = canonicalFetusGroups(fetusGroupsFromText(t?.profile?.d6, n), n);
+        const sameGroups = groups.filter((g) => g.same);
+        t.fetusPlan = {
+            count: n,
+            sexes: kids.map((x) => String(x?.sex || '').trim()),
+            groups,
+            sameOvum: (sameGroups.length === 1 && sameGroups[0].kids.length === n) ? true : (sameGroups.length ? null : false),
+            // ★ 玩家自己填的那一胎：组内内容**只填空、不覆盖**（见统一那几个函数）
+            groupsManual: true,
+            unit: String(t?.fetusPlan?.unit || '').trim() || '胎',
+            adoptedFromD6: true,
+            at: Date.now(),
+        };
+        try { clearProfileFix(k, 'd6', { silent: true }); } catch { /* 忽略 */ }
+        commit();
+        try { applyFetusPlanOf(k); } catch { /* 写不进去也不影响判定 ✓ */ }
+        return true;
+    } catch { return false; }
+}
+
+/**
+ * 判定已经存在时，把「数据项六」里改过的**数量 / 性别 / 分组**同步回判定（不重掷）。
+ * 玩家改分组走 `setFetusGroupsOf`；这里管另外两样，以及"第一次把文字里的分组收进来"。
+ */
+export function syncFetusFromD6(key) {
+    try {
+        const k = String(key || '');
+        const t = state().targets?.[k];
+        if (!t) return false;
+        if (String(t?.vars?.Is_Pregnant ?? '').toLowerCase() !== 'true') return false;
+        const kids = parseFetus(t?.profile?.d6 || '').kids || [];
+        if (!kids.length) return false;
+        const plan = fetusPlanOf(k);
+        if (!plan) return adoptFetusFromD6(k);
+        // ★ 2026-12-08：一窝几百个时卡片只列前 20 行（数量在 plan.count 里）——
+        //   这时候**不许**拿"行数"去覆盖真正的数量，否则改一个字就把 800 变成 20 ✗
+        if (Number(plan.count) > FETUS_ROW_MAX && kids.length <= FETUS_ROW_MAX) return false;
+        const n = kids.length;
+        let changed = false;
+        if (Number(plan.count) !== n) { plan.count = n; changed = true; }
+        const sexes = kids.map((x) => String(x?.sex || '').trim());
+        if (JSON.stringify(plan.sexes || []) !== JSON.stringify(sexes)) { plan.sexes = sexes; changed = true; }
+        if (plan.groupsManual !== true) {
+            // 判定是插件掷的、玩家第一次动文字里的分组 ⇒ 收进来并标成"玩家的"
+            const fromText = canonicalFetusGroups(fetusGroupsFromText(t?.profile?.d6, n), n);
+            if (fromText.some((g) => g.same)) { plan.groups = fromText; plan.groupsManual = true; changed = true; }
+        } else {
+            const canon = canonicalFetusGroups(plan.groups, n);
+            if (JSON.stringify(canon) !== JSON.stringify(plan.groups || [])) { plan.groups = canon; changed = true; }
+        }
+        if (plan.groupsManual === true) {
+            const sameGroups = (plan.groups || []).filter((g) => g.same);
+            const next = (sameGroups.length === 1 && sameGroups[0].kids.length === n) ? true : (sameGroups.length ? null : false);
+            if (plan.sameOvum !== next) { plan.sameOvum = next; changed = true; }
+        }
+        if (changed) commit();
+        return changed;
+    } catch { return false; }
+}
+
+/** 玩家在胎儿页改「谁跟谁一组」：写进判定，不动任何遗传内容 ✓ */
+export function setFetusGroupsOf(key, groupsIn) {
+    try {
+        const k = String(key || '');
+        const t = state().targets?.[k];
+        if (!t) return false;
+        const n = fetusRowCountOf(k);
+        if (!(n >= 1)) return false;
+        // ★ 2026-12-08：一窝几百个（数量 > 卡片行数）时不做逐个分组，
+        //   也不许把 plan.count 改成行数（改一个字就把 800 变 20 ✗）
+        if (Number(fetusPlanOf(k)?.count) > FETUS_ROW_MAX) return false;
+        // ⚠️ 这里允许「同卵组里暂时只有一个人」——玩家正在凑组，界面要能显示这一组；
+        //   算标签 / 统一种族 / 遗传分组时都会把它当单人（`canonicalFetusGroups` 只认 ≥2 ✓）
+        const raw = [];
+        const seen = new Set();
+        for (const g of Array.isArray(groupsIn) ? groupsIn : []) {
+            const ks = (Array.isArray(g?.kids) ? g.kids : [])
+                .map(Number)
+                .filter((i) => Number.isInteger(i) && i >= 0 && i < n && !seen.has(i));
+            if (!ks.length) continue;
+            ks.sort((a, b) => a - b);
+            ks.forEach((i) => seen.add(i));
+            raw.push({ kids: ks, same: g?.same !== false });
+        }
+        raw.sort((a, b) => a.kids[0] - b.kids[0]);
+        const canon = canonicalFetusGroups(raw, n);
+        const full = canon.some((g) => g.same && (g.kids || []).length === n);
+        const anySame = raw.some((g) => g.same && (g.kids || []).length > 1);
+        const plan = fetusPlanOf(k) || { count: n, sexes: [], unit: '胎' };
+        plan.count = n;
+        plan.groups = raw;
+        plan.groupsManual = true;
+        plan.sameOvum = full ? true : (anySame ? null : false);
+        t.fetusPlan = plan;
+        commit();
+        return true;
+    } catch { return false; }
+}
+
+/**
+ * 用「概述 + 每个孩子」直接写回「数据项六」——概述头（几胎 / 同卵）永远按分组生成。
+ * 生长句、模型写的概述句、预产期写回都走它。
+ */
+export function writeFetusOf(key, headIn, kidsIn) {
+    try {
+        const k = String(key || '');
+        const t = state().targets?.[k];
+        if (!t) return false;
+        const plan = fetusPlanOf(k);
+        const n = Math.max(1, Number(plan?.count) || (Array.isArray(kidsIn) ? kidsIn.length : 0));
+        // 没有判定（比如只写了预产期 / 生长句）⇒ 概述头原样留着，不硬套「单胎 / 双胎」✓
+        const head = plan
+            ? fixFetusHead(headIn, n, plan?.sameOvum ?? null, fetusGroupsOf(k), plan?.unit)
+            : String(headIn ?? '');
+        const next = buildFetus(head, kidsIn);
+        if (!t.profile || typeof t.profile !== 'object') t.profile = {};
+        if (String(t.profile.d6 || '') === next) return false;
+        t.profile.d6 = next;
+        commit();
+        return true;
+    } catch { return false; }
+}
+
+/**
+ * 按分组重写「数据项六」的**概述头**，玩家自己写的孕周 / 描述原样留着。
+ * 生长句、模型写的概述句都走它（概述里的「几胎 / 同卵」永远由分组算出来 ✓）。
+ */
+export function renderFetusHeadOf(key, headIn = null) {
+    try {
+        const k = String(key || '');
+        const f = parseFetus(state().targets?.[k]?.profile?.d6 || '');
+        if (!f.kids.length) return String(state().targets?.[k]?.profile?.d6 || '');
+        writeFetusOf(k, headIn === null ? f.head : headIn, f.kids);
+        return String(state().targets?.[k]?.profile?.d6 || '');
+    } catch { return ''; }
+}
+
 
 /** 判「这是不是人类的孩子」—— d6 里没写种族时默认人类（跟 `applyFetusPlanOf` 的兜底一致 ✓） */
 const HUMAN_RACES = ['人类', '人', '人族'];
@@ -8817,27 +9057,13 @@ export function makeFetusPlan(targetKey, countValue, sexValues, ovumValue = null
 
 function rndD100() { return Math.floor(Math.random() * 100) + 1; }
 
-/** 从 d6 概述里的同卵标记推分组（认不出 ⇒ null） */
+/** 从 d6 概述里的同卵标记推分组（老档迁移用；认不出 ⇒ null） */
 function sameOvumGroupsFromD6(key, n) {
     try {
         if (n < 2) return null;
         const d6 = String(state().targets?.[String(key || '')]?.profile?.d6 || '');
-        // ⚠️ 只取到下一个分隔符为止：`（同卵：子1、子2；异卵：子3）` 里那个「子3」不能算进同卵组 ✗
-        const m = d6.match(/同卵\s*[:：]\s*([^）)；;\n]*)/);
-        if (m) {
-            const idx = [];
-            const re = /子\s*(\d+)/g;
-            let x;
-            while ((x = re.exec(m[1]))) idx.push(Number(x[1]) - 1);
-            const ks = idx.filter((i) => i >= 0 && i < n);
-            if (ks.length >= 2) {
-                const set = new Set(ks);
-                const out = [{ kids: ks, same: true }];
-                for (let i = 0; i < n; i++) if (!set.has(i)) out.push({ kids: [i], same: false });
-                return out;
-            }
-        }
-        if (/（同卵）/.test(d6)) return [{ kids: Array.from({ length: n }, (_, i) => i), same: true }];
+        const same = fetusGroupsFromText(d6, n);
+        if (same.length) return canonicalFetusGroups(same, n);
         return null;
     } catch { return null; }
 }
@@ -8851,21 +9077,11 @@ export function heritageGroupsOf(key) {
     const n = kids.length;
     // ④ 没有逐胎（卵群那种一句概括）⇒ 整批一组
     if (!n) return [{ kids: [], same: false, bulk: true }];
-    // ① 人类判过、且记着分组
+    // ① 判定记录里的分组（★ 2026-12-08：玩家自己填的那一胎也走这里；文字不再说话 ✓）
     const plan = t?.fetusPlan;
-    if (plan && Array.isArray(plan.groups) && plan.groups.length) {
-        const out = [];
-        const covered = new Set();
-        for (const g of plan.groups) {
-            const ks = (g?.kids || []).map(Number).filter((i) => i >= 0 && i < n);
-            if (!ks.length) continue;
-            for (const i of ks) covered.add(i);
-            out.push({ kids: ks, same: !!(g.same && ks.length > 1) });
-        }
-        for (let i = 0; i < n; i++) if (!covered.has(i)) out.push({ kids: [i], same: false });
-        if (out.length) return out;
-    }
-    // ② d6 概述里的同卵标记
+    const canon = canonicalFetusGroups(plan?.groups, n);
+    if (plan && Array.isArray(plan.groups) && plan.groups.length) return canon;
+    // ② 还没收进判定（老档）⇒ 先用文字兜一次
     const g2 = sameOvumGroupsFromD6(k, n);
     if (g2) return g2;
     // ③ 每个孩子一组
@@ -8908,14 +9124,26 @@ export function rollTalentFor(key) {
     const sig = heritageSigOf(groups);
     const have = heritageRollsOf(k).talent;
     if (have && have.sig === sig) return have;
-    const out = { sig, at: Date.now(), form: Math.floor(Math.random() * 2) + 1, groups: [] };
+    const out = { sig, at: Date.now(), groups: [] };
+    // ★ 2026-12-08：玩家改过分组 ⇒ **已有的孩子沿用手上那颗**，只给"新进这一胎的孩子"补掷；
+    //   改分组不许把已经写好的天赋重新出题（明确要求 ✓）
+    const manual = state().targets?.[k]?.fetusPlan?.groupsManual === true;
+    let rolled = false;
     for (const g of groups) {
+        const kept = manual ? rollKeptForKids(have, g.kids) : null;
+        if (kept) {
+            out.groups.push({ kids: g.kids, same: g.same, bulk: !!g.bulk, roll: kept.roll, tier: kept.tier });
+            continue;
+        }
         const roll = rndD100();
+        rolled = true;
         out.groups.push({
             kids: g.kids, same: g.same, bulk: !!g.bulk,
             roll, tier: talentTierLabelOf(roll, k) || '',
         });
     }
+    // 一个组都没重掷 ⇒ 连形态那颗也沿用旧的（不掷就不掷 ✓）
+    out.form = rolled ? (Math.floor(Math.random() * 2) + 1) : (Number(have?.form) || 1);
     saveHeritageRolls(k, { talent: out });
     commit();
     return out;
@@ -8936,7 +9164,14 @@ export function rollDominantSrcFor(key) {
     const have = heritageRollsOf(k).domSrc;
     if (have && have.sig === sig) return have;
     const out = { sig, at: Date.now(), groups: [] };
+    // ★ 2026-12-08：同 rollTalentFor —— 改分组只给新孩子补掷，已有的沿用手上那颗 ✓
+    const manual = state().targets?.[k]?.fetusPlan?.groupsManual === true;
     for (const g of groups) {
+        const kept = manual ? rollKeptForKids(have, g.kids) : null;
+        if (kept) {
+            out.groups.push({ kids: g.kids, same: g.same, bulk: !!g.bulk, roll: kept.roll, mode: kept.mode });
+            continue;
+        }
         const roll = rndD100();
         out.groups.push({
             kids: g.kids, same: g.same, bulk: !!g.bulk,
@@ -8946,6 +9181,22 @@ export function rollDominantSrcFor(key) {
     saveHeritageRolls(k, { domSrc: out });
     commit();
     return out;
+}
+
+/**
+ * 从旧结果里找「这一组的孩子」用过的那一颗（改分组之后沿用，不重掷）。
+ * 判据：组里任意一个孩子以前在某一组里 ⇒ 沿用那一组的骰值与结论。
+ */
+function rollKeptForKids(have, kids) {
+    try {
+        const gs = Array.isArray(have?.groups) ? have.groups : [];
+        const want = (Array.isArray(kids) ? kids : []).map(Number);
+        for (const i of want) {
+            const hit = gs.find((g) => (g?.kids || []).map(Number).includes(i));
+            if (hit) return { roll: hit.roll, tier: hit.tier, mode: hit.mode };
+        }
+        return null;
+    } catch { return null; }
 }
 
 /**
@@ -8979,10 +9230,19 @@ export function unifySameOvumTraits(targetKey = null) {
             const extra = pick('extra');
             const talent = pick('talent');
             const strength = pick('strength');
+            // ★ 2026-12-08：玩家自己填的那一胎 / 玩家改过分组 ⇒ **只补空格，不覆盖已有内容**
+            const fillOnly = t?.fetusPlan?.groupsManual === true;
             for (const i of ks) {
-                if (extra && String(f.kids[i].extra || '').trim() !== extra) { f.kids[i].extra = extra; changed = true; }
-                if (talent && String(f.kids[i].talent || '').trim() !== talent) { f.kids[i].talent = talent; changed = true; }
-                if (strength && String(f.kids[i].strength || '').trim() !== strength) { f.kids[i].strength = strength; changed = true; }
+                const put = (field, v) => {
+                    if (!v) return;
+                    if (fillOnly && String(f.kids[i]?.[field] || '').trim()) return;
+                    if (String(f.kids[i][field] || '').trim() === v) return;
+                    f.kids[i][field] = v;
+                    changed = true;
+                };
+                put('extra', extra);
+                put('talent', talent);
+                put('strength', strength);
             }
         }
         if (!changed) return false;
@@ -9049,6 +9309,8 @@ export function applyTalentStrength(key) {
             if (!word) continue;
             for (const i of gk) {
                 if (!talOf(i)) continue;        // 没天赋的那个孩子也不写强度
+                // ★ 2026-12-08：玩家自己填的那一胎 / 改过分组 ⇒ 已有强度不动（只补空 ✓）
+                if (t?.fetusPlan?.groupsManual === true && String(f.kids[i].strength || '').trim()) continue;
                 if (String(f.kids[i].strength || '') !== word) { f.kids[i].strength = word; changed = true; }
             }
         }
@@ -9151,7 +9413,8 @@ export function rerollHeritageAll(key) {
 
 /**
  * 胎数词 + 同卵 / 异卵标签：`单胎` / `双胎（同卵）` / `三胎（异卵）` /
- * `三胎（同卵：子1、子3；异卵：子2）`
+ * `三胎（同卵：子1、子3；异卵：子2）` /
+ * `四胎（同卵 子1、子2 ＋ 同卵 子3、子4 ＋ 异卵 子5）`（两组以上同卵时才用这种写法）
  * ★ 两处共用（d6 概述头、发给模型的胎儿摘要）—— 判据只写一份 ✓
  */
 function fetusCountParts(n, sameOvum = null, groups = null, unit = '胎') {
@@ -9161,42 +9424,66 @@ function fetusCountParts(n, sameOvum = null, groups = null, unit = '胎') {
     const word = (u === '胎')
         ? (FETUS_COUNT_WORDS[count] || `${count}胎`)
         : `${count} ${u}`;
-    // ★ 2026-10-23：多胎一律标清——同卵「（同卵）」、异卵「（异卵）」、
-    //   混合「（同卵：子1、子2；异卵：子3）」，别再让"没标"代表异卵 ✓
-    let tag = '';
-    // ★ 2026-11-07：一窝几百上千个时不逐个子位列出来（那样光标签就几千字 ✗）——
-    //   只写「同卵 / 异卵 / 同卵＋异卵」三种之一，明细在下面的行里 ✓
-    if (count >= 2 && count > FETUS_ROW_MAX) {
-        const gs = Array.isArray(groups) ? groups : [];
-        const hasSame = gs.some((g) => g && g.same === true) || sameOvum === true;
-        const hasDiff = gs.some((g) => g && g.same !== true) || sameOvum === false;
-        tag = (hasSame && hasDiff) ? '（同卵＋异卵）' : (hasSame ? '（同卵）' : (hasDiff ? '（异卵）' : ''));
-    } else if (count >= 2) {
-        const same = [];
-        const diff = [];
-        if (Array.isArray(groups) && groups.length) {
-            for (const g of groups) {
-                const kids = Array.isArray(g?.kids) ? g.kids : [];
-                for (const k of kids) (g.same && kids.length > 1 ? same : diff).push(Number(k) + 1);
-            }
-        } else if (sameOvum === true) {
-            for (let i = 1; i <= count; i++) same.push(i);
-        } else if (sameOvum === false) {
-            for (let i = 1; i <= count; i++) diff.push(i);
-        }
-        same.sort((a, b) => a - b);
-        diff.sort((a, b) => a - b);
-        if (same.length && diff.length) {
-            tag = `（同卵：${same.map((i) => '子' + i).join('、')}；异卵：${diff.map((i) => '子' + i).join('、')}）`;
-        } else if (same.length) tag = '（同卵）';
-        else if (diff.length) tag = '（异卵）';
+    if (count < 2) return { word, tag: '' };
+    // 完整覆盖的分组（单人组也带上）；没给就用 sameOvum 那一个布尔兜
+    const canon = (Array.isArray(groups) && groups.length) ? canonicalFetusGroups(groups, count) : [];
+    const sameGroups = canon.filter((g) => g.same && (g.kids || []).length > 1);
+    // ★ 2026-11-07：一窝几百上千个时不逐个子位列出来（那样光标签就几千字 ✗）
+    if (count > FETUS_ROW_MAX) {
+        const hasSame = sameGroups.length > 0 || sameOvum === true;
+        const hasDiff = canon.some((g) => !g.same) || sameOvum === false;
+        const tag = (hasSame && hasDiff) ? '（同卵＋异卵）' : (hasSame ? '（同卵）' : (hasDiff ? '（异卵）' : ''));
+        return { word, tag };
     }
-    return { word, tag };
+    // 整胎同卵
+    if (sameGroups.length === 1 && sameGroups[0].kids.length === count) return { word, tag: '（同卵）' };
+    // 一个同卵组都没有
+    if (!sameGroups.length) {
+        if (canon.length) return { word, tag: '（异卵）' };
+        if (sameOvum === true) return { word, tag: '（同卵）' };
+        if (sameOvum === false) return { word, tag: '（异卵）' };
+        return { word, tag: '' };
+    }
+    // 一组同卵 ＋ 其余各自单独：沿用老写法（面板和以前的记录都长这样 ✓）
+    if (sameGroups.length === 1) {
+        const ks = sameGroups[0].kids;
+        const set = new Set(ks);
+        const rest = [];
+        for (let i = 0; i < count; i++) if (!set.has(i)) rest.push(i + 1);
+        return {
+            word,
+            tag: `（同卵：${ks.map((i) => '子' + (i + 1)).join('、')}`
+                + (rest.length ? `；异卵：${rest.map((i) => '子' + i).join('、')}` : '') + '）',
+        };
+    }
+    // ★ 2026-12-08：两组以上同卵 ⇒ 按组各写一段（「同卵①」那种圈号不用，直接写组里有谁）
+    const segs = [];
+    const covered = new Set();
+    for (const g of sameGroups) {
+        g.kids.forEach((i) => covered.add(i));
+        segs.push('同卵 ' + g.kids.map((i) => '子' + (i + 1)).join('、'));
+    }
+    const rest = [];
+    for (let i = 0; i < count; i++) if (!covered.has(i)) rest.push(i + 1);
+    if (rest.length) segs.push('异卵 ' + rest.map((i) => '子' + i).join('、'));
+    return { word, tag: '（' + segs.join(' ＋ ') + '）' };
 }
 
 // ★ 2026-11-07：胎儿卡一页最多列几行（**只是显示**，不是胎数上限）——
 //   一窝 800 枚时卡片写成「800 枚」＋ 前 20 行，出生按真实数量逐条建档 ✓
 export const FETUS_ROW_MAX = 20;
+
+/** 胎数词 + 同卵段（界面预览用；跟概述头、发给模型那句是同一份判断 ✓） */
+export function fetusTagOf(n, groups = null, unit = '胎') {
+    try { return fetusCountParts(n, null, groups, unit); }
+    catch { return { word: '', tag: '' }; }
+}
+
+/** 去掉概述开头那段「几胎（同卵）」—— 玩家自己写的那部分（孕周 / 描述）从这之后开始 ✓ */
+export function stripFetusTag(head) {
+    const re = /^\s*(单胎|双胞胎|双胎|三胎|四胎|五胎|六胎|多胎|\d+\s*(?:胎|枚|只))\s*(?:（(?:同卵|异卵)[^）]*）)?\s*(?:·\s*)?/;
+    return String(head || '').replace(re, '').trim();
+}
 
 /** d6 概述开头那个词按 plan 对齐（没有就补在最前面 ✓）；同卵 / 异卵 / 混合都标出来 */function fixFetusHead(head, n, sameOvum = null, groups = null, unit = '胎') {
     const { word, tag } = fetusCountParts(n, sameOvum, groups, unit);
@@ -9228,7 +9515,7 @@ export function fetusBriefText(targetKey = null) {
         const kids = parseFetus(t.profile?.d6 || '').kids || [];
         const n = Math.max(0, Number(plan?.count) || kids.length || 0);
         if (!n) return '';
-        const { word, tag } = fetusCountParts(n, plan?.sameOvum ?? null, plan?.groups || null, plan?.unit);
+        const { word, tag } = fetusCountParts(n, plan?.sameOvum ?? null, fetusGroupsOf(t.key || targetKey), plan?.unit);
         // 致孕方：d6 里那格优先（逐胎锁定写进去的），缺了再从锁定表补 ✓
         let locks = [];
         try { locks = getImpregnatorLocks(t.key || targetKey) || []; } catch { /* 忽略 */ }
@@ -9275,8 +9562,10 @@ export function applyFetusPlanOf(targetKey = null) {
         const t = state().targets?.[targetKey];
         const plan = t?.fetusPlan;
         if (!t || !plan || !(Number(plan.count) >= 1)) return false;
-        // ★ 手改修正：玩家手改过 d6 ⇒ 这一格归玩家（换了一胎时 `syncPregnancyState` 会交回 ✓）
-        if (isProfileFieldFixed(targetKey, 'd6')) return false;
+        // ★ 2026-12-08：这一格**不再靠手改冻结保命** ——
+        //   判定已经锁住「几个 / 各是男是女 / 怎么分组」，内容（种族 / 遗传 / 孕期）都在行的素材里；
+        //   冻结还在的话，连锁住之后连生长句都不再更新（旧版症状）。
+        //   ⚠️ 分区写回：只重写概述头和性别，行里的素材一个字不动 ✓
         // ⚠️ **没孕就别再往里写**：分娩 / 妊娠终止之后模型会把 d6 写成「无」，
         //   而 plan 要到**下一胎怀上**才清（`syncPregnancyState`）⇒ 不加这道闸，
         //   生完孩子那一轮 d6 会被 plan 又填回"子1 子2"✗
@@ -9327,8 +9616,12 @@ export function applyFetusPlanOf(targetKey = null) {
         // ★ 2026-10-23：按**组**统一（不再只认"整胎同卵"）——
         //   同卵组内：致孕方 / 种族 / 显性隐性 / 性别必须完全一样（同一个基因组 ✓）；
         //   异卵的各自独立，混合胎只合那一对 ✓
+        // ★ 2026-12-08：玩家自己填的那一胎（`groupsManual`）**只填空、不覆盖** ——
+        //   改分组只改归属，已有的外貌 / 天赋一个字不动（明确要求 ✓）
         const planGroups = (() => {
-            if (Array.isArray(plan.groups) && plan.groups.length) return plan.groups;
+            // 只取「同卵组」；没被任何组覆盖的孩子由 fetusCountParts 当单人（异卵）
+            const sameOnly = canonicalFetusGroups(plan.groups, Number(plan.count) || 0).filter((g) => g.same);
+            if (sameOnly.length) return sameOnly;
             const n = Number(plan.count) || 0;
             if (n >= 2 && plan.sameOvum === true) return [{ kids: Array.from({ length: n }, (_, i) => i), same: true }];
             return null;
@@ -9340,7 +9633,12 @@ export function applyFetusPlanOf(targetKey = null) {
                 for (const fname of ['impregnator', 'race', 'extra', 'talent', 'strength', 'sex']) {
                     let v = '';
                     for (const k of gk) { const s = String(kids[k]?.[fname] || '').trim(); if (s) { v = s; break; } }
-                    if (v) for (const k of gk) kids[k][fname] = v;
+                    if (!v) continue;
+                    for (const k of gk) {
+                        // 判定是插件掷的 ⇒ 照旧统一；玩家自己填的那一胎 ⇒ 只补空格
+                        if (plan.groupsManual === true && String(kids[k]?.[fname] || '').trim()) continue;
+                        kids[k][fname] = v;
+                    }
                 }
             }
         }
@@ -9348,7 +9646,7 @@ export function applyFetusPlanOf(targetKey = null) {
         //   所以这里不再替它按孕周填那句；概述里有什么就保留什么 ✓
         const head = f.head;
         const next = buildFetus(fixFetusHead(head, Number(plan.count), plan.sameOvum,
-            Array.isArray(plan.groups) ? plan.groups : null, plan.unit), kids);
+            planGroups, plan.unit), kids);
         if (next && next !== t.profile.d6) {
             if (!t.profile || typeof t.profile !== 'object') t.profile = {};
             t.profile.d6 = next;
@@ -11267,6 +11565,16 @@ export function birthKidsSnapshotOf(key, rawD6 = '') {
         const m = String(raw).match(/(\d+)\s*(?:枚|只|胎)/);
         if (m) count = Number(m[1]) || 0;
     }
+    // ★ 2026-12-08：同卵标记跟着孩子走（出生以后也看得出哪几个是同一个基因组 ✓）
+    try {
+        const groups = fetusGroupsOf(k);
+        let gi = 0;
+        for (const g of groups) {
+            if (!g.same || (g.kids || []).length < 2) continue;
+            gi++;
+            for (const i of g.kids) if (kids[i]) { kids[i].twin = true; kids[i].twinGroup = 'g' + gi; }
+        }
+    } catch { /* 读不到分组就不标 */ }
     return { kids, count, unit: String(plan?.unit || '').trim() || '胎' };
 }
 
@@ -12424,7 +12732,9 @@ export function expandBirthKids(kids, count) {
         for (let i = 0; i < c && out.length < n; i++) out.push({ ...k, count: undefined });
     }
     // ② 还没凑满就照第一条的模板补（数量就是这么来的 ✓）
-    while (out.length < n) out.push({ ...(list[0] || {}) });
+    // ★ 2026-12-08：补出来的那些**不能继承第一条的「同卵」标记** ——
+    //   那个标记只属于真正的同卵组（同一组里那两个），一窝几百个时照模板复制会把整窝都标成同卵 ✗
+    while (out.length < n) out.push({ ...(list[0] || {}), twin: false, twinGroup: '' });
     return out;
 }
 
@@ -12468,6 +12778,9 @@ export function addChildren(kids, opts = {}) {
             heritage: String(k.extra || '').trim(),      // 遗传能力（显性 / 隐性携带）
             talent: String(k.talent || '').trim(),        // 天赋（职业 / 身份 / 训练出来的东西，一整句话）
             strength: String(k.strength || '').trim(),    // 天赋强度（插件按档位填）
+            // ★ 2026-12-08：同卵标记（同一个基因组的那几个孩子）
+            twin: k.twin === true,
+            twinGroup: String(k.twinGroup || ''),
             // ★ 2026-11-07：单个孩子「不发给主 API」的开关（账本照留，只是不进那一段 ✓）
             mute: k.mute === true,
             birthDate: date,                             // 出生日期（精确到日；剧情没给就是虚拟日期 ✓）
@@ -12604,6 +12917,8 @@ export function childrenForPanel(key) {
             strength: x.strength || '',
             // ★ 2026-11-07：这颗开关在面板上（不发 ≠ 删，账本照留 ✓）
             mute: x.mute === true,
+            // ★ 2026-12-08：同卵（同一个基因组生出来的那几个孩子）
+            twin: x.twin === true,
             birthDate: x.birthDate || '',
             age: childAgeText(x.birthDate, now),
         })),

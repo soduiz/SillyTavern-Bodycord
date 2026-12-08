@@ -63,6 +63,9 @@ import {
     hatchClutchesNow,
     fetusPlanOf,
     fetusGrowthStageForPrompt,
+    adoptFetusFromD6,
+    renderFetusHeadOf,
+    writeFetusOf,
     setFetusPlanOf,
     isTargetLoose,
     makeFetusPlan,
@@ -1920,13 +1923,9 @@ export function ensureGestationDates() {
                     } catch { /* 记不上不影响 */ }
                 }
             });
-            // ★ 条目里的孕期写回 d6（手改过 d6 就归玩家，不写 ✓）
-            if (wroteD6 && !isProfileFieldFixed(t.key, 'd6')) {
-                try {
-                    if (!t.profile || typeof t.profile !== 'object') t.profile = {};
-                    t.profile.d6 = buildFetus(f.head, kidsNext);
-                    commit();
-                } catch { /* 写不回不影响预产期 */ }
+            // ★ 条目里的孕期写回 d6（概述头由分组生成，只动预产期那几格 ✓）
+            if (wroteD6) {
+                try { writeFetusOf(t.key, f.head, kidsNext); } catch { /* 写不回不影响预产期 */ }
             }
             // ★ 影子比对：只报不拦（同一个差异只报一次 ✓）
             try { shadowLog(t.key); } catch { /* 忽略 */ }
@@ -1972,9 +1971,8 @@ function syncFetusGrowthLine(t, stages) {
         const hit = stages.find((x) => week >= x.from && week <= x.to) || null;
         const next = hit ? (head ? head + ' · ' + hit.desc : hit.desc) : head;
         if (next === String(f.head || '')) return;
-        if (!t.profile || typeof t.profile !== 'object') t.profile = {};
-        t.profile.d6 = buildFetus(next, f.kids);
-        commit();
+        // ★ 2026-12-08：写回时概述头由分组生成（几胎 / 同卵），只换生长那一句 ✓
+        renderFetusHeadOf(t.key, next);
     } catch { /* 写不上不影响别的 ✓ */ }
 }
 
@@ -3140,9 +3138,18 @@ export async function rollHeritageNow(key) {
 export function ensureFetusPlanFor(t) {
     try {
         if (!t || !t.key) return;
+        if (fetusPlanOf(t.key)) return;                       // 这一胎判过了
+        // ★★ 2026-12-08：**玩家自己填的那一胎先收成判定，一个骰子都不掷**。
+        //   中途换插件的老档就靠这一步：不然"怀孕了但这一胎没判过"会被当成新的一胎，
+        //   按族的分档重掷胎数与性别 ⇒ 手填的双胎男变单胎男 / 女。
+        //   外部植入跳过（枚数是剧情给的，不按条目算 ✓）。
+        if (!implantDateOf(t.key) && adoptFetusFromD6(t.key)) {
+            console.log('[Bodycord] 手填的胎儿已收成判定（不重掷）：'
+                + (displayName(t) || t.key));
+            return;
+        }
         // ★ 手改修正：玩家手改过 d6 ⇒ 这一轮别覆盖玩家那份（换了一胎时 `syncPregnancyState` 会交回 ✓）
         if (isProfileFieldFixed(t.key, 'd6')) return;
-        if (fetusPlanOf(t.key)) return;                       // 这一胎判过了
         // ★★ 2026-10-23（需求方的口径：**着床和胎儿不许同一轮判**）——
         //   切孕那一步会打上 `fetusPlanPending`：这一轮只算着床，胎数/性别留到**下一轮**。
         //   这里的"吃掉标记"就是"这一轮不判"，下一轮才真正开判 ✓

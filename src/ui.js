@@ -39,6 +39,8 @@ import {
     alertEntriesForBubble, markAlertSeen,
     syncLastFloorSnapshot, getOvuJudgment, fertilityRateTextOf, dropConceiveAlerts,
     syncPlanSexesFromD6,
+    fetusPlanOf, fetusGroupsOf, canonicalFetusGroups, setFetusGroupsOf, syncFetusFromD6, adoptFetusFromD6,
+    fetusTagOf, stripFetusTag, FETUS_ROW_MAX,
     heritageRollsOf, ensureHeritageRollsFor, rerollHeritageAll,
     rerollTalentGroup, setTalentGroupTier, rerollDominantGroup, setDominantGroupMode,
     clearSpermLoad,
@@ -1578,8 +1580,8 @@ export function resetLyricCfgAndApply() { return resetLyricCfg(); }
  *     两边不一致会被测试当场抓出来（自测脚本）✓
  *   · `manifest.json` 的 `version` 也写成同一个完整串（酒馆扩展卡片上显示的就是它）✓
  */
-export const PLUGIN_VERSION = '2.7';
-export const BUILD_STAMP = '2026-12-04-1';
+export const PLUGIN_VERSION = '2.8';
+export const BUILD_STAMP = '2026-12-08-4';
 /** 界面上给人看的完整版本串：`1.0（构建号）` */
 export const BUILD_LABEL = PLUGIN_VERSION + '（' + BUILD_STAMP + '）';
 
@@ -3255,6 +3257,14 @@ export function demoChildren(activeKey = '') {
         });
     }
     const now = '1年06月20日';
+    // ★ 2026-12-08：两个孩子的那份做成「同卵」——面板上的「同卵」标记玩家在预览里也看得到；
+    //   同一个基因组 ⇒ 性别与种族必须一样（样例也要讲得通 ✓）
+    if (kids.length >= 2) {
+        kids[0].sex = '女';
+        kids[1].sex = '女';
+        kids[1].race = kids[0].race;
+        for (const c of kids) c.twin = true;
+    }
     for (const c of kids) c.age = childAgeText(c.birthDate, now);
     return { count: kids.length, activeName: who || '示例角色', now, list: kids.slice().reverse() };
 }
@@ -4106,18 +4116,129 @@ function buildSourceEditor(key, after) {
     return wrap;
 }
 
-function buildFetusEditor(d6Input, draft) {
+/**
+ * 「数据项六」的结构化编辑：一行一个**胎儿**。
+ *
+ * ★ 2026-12-08 改版（玩家要求）：
+ *   · 概述开头那段「几胎（同卵）」**不在这里编辑** —— 它由分组算出来，玩家只写孕周与描述；
+ *   · 每个胎儿有一个「同卵组」下拉：异卵（单独） / 已有的某一组 / 新建一组；
+ *   · 改分组只改归属，**已有的显性 / 隐性 / 天赋 / 强度一个字都不动**，也不重掷；
+ *   · 保存即写进判定（数量 / 性别 / 分组），没有判定就当场建一份（不掷骰）。
+ *
+ * @param {{value:string}} d6Input 有 `.value` 的载体（文本框 / 代理）
+ * @param {{d6:string}} draft 载体写回的地方
+ * @param {{key?:string}} opts 哪个对象（读分组 / 写判定用）
+ */
+function buildFetusEditor(d6Input, draft, opts = {}) {
+    const key = String(opts.key || '');
     const wrap = h('div', { class: 'bc-fetus-editor' });
     let { head, kids } = parseFetus(d6Input.value);
 
-    const headInput = textInput(head, (v) => { head = v; sync(); },
-        { placeholder: '例：双胎 · 孕10周，均心跳有力' });
+    const unitOf = () => { try { return String(fetusPlanOf(key)?.unit || '胎') || '胎'; } catch { return '胎'; } };
+    const pregnant = () => {
+        try { return String(state().targets?.[key]?.vars?.Is_Pregnant ?? '').toLowerCase() === 'true'; }
+        catch { return false; }
+    };
+
+    // 本地分组：**只放同卵组**（异卵 ＝ 不在任何组里）。允许组里暂时只有一个人（正在凑组 ✓）
+    let groups = (() => {
+        try {
+            const plan = fetusPlanOf(key);
+            if (plan && Array.isArray(plan.groups) && plan.groups.length) {
+                return plan.groups
+                    .map((g) => ({ kids: (g?.kids || []).map(Number).filter((i) => i >= 0 && i < kids.length), same: g?.same !== false }))
+                    .filter((g) => g.same && g.kids.length);
+            }
+            return fetusGroupsOf(key).filter((g) => g.same && (g.kids || []).length).map((g) => ({ kids: g.kids.slice(), same: true }));
+        } catch { return []; }
+    })();
+
+    let headFree = stripFetusTag(head);
+    const preview = h('div', { class: 'bc-hint' });
+    const grpHint = h('div', { class: 'bc-hint' });
+
+    const headInput = textInput(headFree, (v) => { headFree = v; sync(); },
+        { placeholder: '例：孕10周，均心跳有力' });
 
     const tableHost = h('div', { class: 'bc-zone-table' });
 
+    function tagOf(n) {
+        try { return fetusTagOf(n, canonicalFetusGroups(groups, n), unitOf()); }
+        catch { return { word: '', tag: '' }; }
+    }
+
+    function persistGroups() {
+        if (!key || !pregnant()) return;
+        try { setFetusGroupsOf(key, groups); } catch { /* 写不进也不挡编辑 */ }
+    }
+
     function sync() {
-        d6Input.value = buildFetus(head, kids);
+        const n = Math.max(0, kids.length);
+        if (!n) {
+            d6Input.value = '无';
+            draft.d6 = '无';
+            preview.textContent = '还没有胎儿。点下面「＋ 添加一个胎儿」';
+            grpHint.textContent = '';
+            return;
+        }
+        const { word, tag } = tagOf(n);
+        const full = [word + tag, headFree].filter(Boolean).join(' · ');
+        d6Input.value = buildFetus(full, kids);
         draft.d6 = d6Input.value;
+        preview.textContent = '概述那一句现在是：' + (word + tag) + (headFree ? (' · ' + headFree) : '');
+        // 组里不一致只提示一句，**不改数据**（她定的 ✓）
+        const bad = [];
+        for (const g of groups) {
+            const ks = (g.kids || []).filter((i) => i >= 0 && i < n);
+            if (ks.length < 2) continue;
+            const pick = (f) => [...new Set(ks.map((i) => String(kids[i]?.[f] || '').trim()).filter(Boolean))];
+            const sx = pick('sex');
+            const imp = pick('impregnator');
+            const who = '同卵组（' + ks.map((i) => '子' + (i + 1)).join('、') + '）';
+            if (sx.length > 1) bad.push(who + '里性别不一样');
+            if (imp.length > 1) bad.push(who + '里致孕方不一样');
+        }
+        grpHint.textContent = bad.slice(0, 3).join('；');
+    }
+
+    function reassign(i, val) {
+        // 组用「组里最前面那个孩子」当身份（不能用下标：组被移空之后下标会跳 ✗）
+        const list = groups.map((g) => ({
+            ref: Math.min(...g.kids),
+            kids: (g.kids || []).filter((x) => x !== i),
+            same: g.same,
+        }));
+        if (String(val) === 'new') list.push({ ref: i, kids: [i], same: true });
+        else if (String(val) !== '0') {
+            const ref = Number(String(val).replace(/^g/, ''));
+            const hit = list.find((g) => g.ref === ref);
+            if (hit) hit.kids.push(i);
+            else list.push({ ref, kids: [i], same: true });
+        }
+        groups = list
+            .filter((g) => g.kids.length)
+            .map((g) => ({ kids: g.kids.slice().sort((a, b) => a - b), same: g.same }));
+        groups.sort((a, b) => Math.min(...a.kids) - Math.min(...b.kids));
+        persistGroups();
+        sync();
+        rebuild();
+    }
+
+    function groupValueOf(i) {
+        const g = groups.find((x) => (x.kids || []).includes(i));
+        return g ? ('g' + Math.min(...g.kids)) : '0';
+    }
+
+    function groupOptions() {
+        const opts2 = [['0', '异卵（单独）']];
+        groups.forEach((g) => {
+            const ks = (g.kids || []).slice().sort((a, b) => a - b);
+            const label = '同卵组（' + ks.map((i) => '子' + (i + 1)).join('、') + '）'
+                + (ks.length < 2 ? ' 还要再加一个' : '');
+            opts2.push(['g' + Math.min(...g.kids), label]);
+        });
+        opts2.push(['new', '＋ 新建一组']);
+        return opts2;
     }
 
     function rebuild() {
@@ -4125,11 +4246,12 @@ function buildFetusEditor(d6Input, draft) {
         if (!kids.length) {
             tableHost.appendChild(h('div', { class: 'bc-hint', text: '还没有胎儿。点下面「＋ 添加一个胎儿」' }));
         }
+        const bulk = kids.length > FETUS_ROW_MAX;
         kids.forEach((k, i) => {
             const block = h('div', { class: 'bc-fetus-kid' });
             const row = h('div', { class: 'bc-zone-row' });
-            const cell = (key, ph, flex) => {
-                const inp = textInput(k[key] || '', (v) => { k[key] = v; sync(); }, { placeholder: ph });
+            const cell = (field, ph, flex) => {
+                const inp = textInput(k[field] || '', (v) => { k[field] = v; sync(); }, { placeholder: ph });
                 inp.classList.add('bc-zone-cell');
                 row.appendChild(h('div', { class: 'bc-zone-field', style: { flex } }, inp));
             };
@@ -4138,34 +4260,42 @@ function buildFetusEditor(d6Input, draft) {
             cell('race', '狼人', '1fr');
             cell('sex', '男', '.7fr');
             cell('impregnator', '例：示例角色·甲', '1.2fr');
-            // ★ 这一格是**自由尾巴**：显性外貌和隐性携带都写在这儿（模块规定的格式）——
-            //   隐性呢？，其实能填、只是原 placeholder 只举了显性 ✗
-            //   ⇒ 例子改成"两样都举"，跟项目里已有的样例格式对齐（用 ｜ 分隔）✓
-            // ★ 「显性外貌 / 隐性携带」界面上分两格 —— 见下面 `herRow`（**数据还是一段** ✓）
-
+            // 同卵组单独一行（挤在同一行里窄屏会压扁下拉的字 ✓）
+            if (!bulk) {
+                const grpRow = h('div', { class: 'bc-zone-row bc-fetus-row2' });
+                const dd = dropdown(groupValueOf(i), groupOptions(),
+                    (v) => reassign(i, v), { title: '这个孩子跟谁同卵（只改归属，外貌天赋不动）' });
+                grpRow.appendChild(h('div', { class: 'bc-zone-field bc-fetus-lab', style: { flex: '0 0 auto' }, text: '同卵组' }));
+                grpRow.appendChild(h('div', { class: 'bc-zone-field', style: { flex: '1fr' } }, dd));
+                block.appendChild(grpRow);
+            }
             row.appendChild(h('div', { class: 'bc-zone-op' },
                 h('div', {
                     class: 'bc-icon-btn', title: '删掉这个胎儿',
                     text: '✕',
-                    onclick: () => { kids.splice(i, 1); sync(); rebuild(); },
+                    onclick: () => {
+                        kids.splice(i, 1);
+                        groups = groups
+                            .map((g) => ({ kids: (g.kids || []).filter((x) => x !== i).map((x) => (x > i ? x - 1 : x)), same: g.same }))
+                            .filter((g) => g.kids.length);
+                        persistGroups();
+                        sync(); rebuild();
+                    },
                 })));
             block.appendChild(row);
-            // ★ 第二行：孕期 / 预产期 —— **格式只有剧情/种族表知道**，所以给输入框 + 例子，
-            //   别让玩家自己去猜那串怎么写（玩家不知道什么格式合适 ✓）
+            // 第二行：孕期 / 预产期
             const row2 = h('div', { class: 'bc-zone-row bc-fetus-row2' });
-            for (const [key, label, ph, flex] of [
+            for (const [field, label, ph, flex] of [
                 ['gest', '孕期', '例：12-15 个月', '1fr'],
                 ['due', '预产期', '例：1年09月12日', '1.2fr'],
             ]) {
-                const inp = textInput(k[key] || '', (v) => { k[key] = v; sync(); }, { placeholder: ph });
+                const inp = textInput(k[field] || '', (v) => { k[field] = v; sync(); }, { placeholder: ph });
                 inp.classList.add('bc-zone-cell');
                 row2.appendChild(h('div', { class: 'bc-zone-field bc-fetus-lab', style: { flex: '0 0 auto' }, text: label }));
                 row2.appendChild(h('div', { class: 'bc-zone-field', style: { flex } }, inp));
             }
             block.appendChild(row2);
-            // ★ 「显性外貌 / 隐性携带」**界面上分两格**——
-            //   ⚠️ **只是界面分两格，数据还是一段**（`extra` 那串自由尾巴）✓
-            //   拆 / 拼走 `fetus.js` 的 `splitHeritage` / `joinHeritage`（认不出的余项原样留着 ✓）
+            // 显性外貌 / 隐性携带（界面上分两格，数据还是一段 ✓）
             const herRow = h('div', { class: 'bc-zone-row bc-fetus-row2' });
             for (const [hk, label, ph, flex] of [
                 ['dom', '显性外貌', '例：银发褐瞳', '1fr'],
@@ -4175,7 +4305,7 @@ function buildFetusEditor(d6Input, draft) {
                 const inp = textInput(cur, (v) => {
                     const p = splitHeritage(k.extra || '');
                     p[hk] = v;
-                    k.extra = joinHeritage(p);      // ⇒ 还是**同一段**写回 d6 ✓
+                    k.extra = joinHeritage(p);
                     sync();
                 }, { placeholder: ph });
                 inp.classList.add('bc-zone-cell');
@@ -4183,8 +4313,7 @@ function buildFetusEditor(d6Input, draft) {
                 herRow.appendChild(h('div', { class: 'bc-zone-field', style: { flex } }, inp));
             }
             block.appendChild(herRow);
-            // ★ 2026-10-24：第三格「天赋」——
-            //   职业 / 身份 / 训练出来的感知与耐受都归这里，写成一整句话（句子里本来就有逗号，所以单独一格）
+            // 天赋（一整句话）
             const talRow = h('div', { class: 'bc-zone-row bc-fetus-row2' });
             {
                 const inp = textInput(k.talent || '', (v) => { k.talent = v; sync(); },
@@ -4194,7 +4323,7 @@ function buildFetusEditor(d6Input, draft) {
                 talRow.appendChild(h('div', { class: 'bc-zone-field', style: { flex: '1fr' } }, inp));
             }
             block.appendChild(talRow);
-            // ★ 2026-10-24：第四格「强度」—— 跟天赋内容分开（内容由模型写，强度由插件按档位填）
+            // 强度（插件按档位填）
             const stgRow = h('div', { class: 'bc-zone-row bc-fetus-row2' });
             {
                 const inp = textInput(k.strength || '', (v) => { k.strength = v; sync(); },
@@ -4209,11 +4338,12 @@ function buildFetusEditor(d6Input, draft) {
     }
 
     wrap.appendChild(h('div', { class: 'bc-label', text: '每个胎儿单独填（改完自动同步，不用手打那串格式）' }));
+    wrap.appendChild(preview);
     wrap.appendChild(h('div', { class: 'bc-fetus-head' },
-        h('span', { class: 'bc-hint', text: '概述' }), headInput));
+        h('span', { class: 'bc-hint', text: '你写的部分' }), headInput));
+    wrap.appendChild(h('div', { class: 'bc-hint', text: '「几胎」「同卵 / 异卵」由分组自动生成，这里只写孕周和描述' }));
     wrap.appendChild(tableHost);
-    // 按钮和说明**分两行**放。原来挤在同一行，说明文字太长会把按钮压扁
-    // （中文的 min-content 就一个字，一压就竖排）。
+    wrap.appendChild(grpHint);
     wrap.appendChild(h('div', { class: 'bc-row' },
         h('div', {
             class: 'bc-icon-btn bc-add-btn', title: '添加一个胎儿',
@@ -4225,9 +4355,13 @@ function buildFetusEditor(d6Input, draft) {
         }),
     ));
     wrap.appendChild(h('div', { class: 'bc-hint', text: '致孕方直接填在这一行上，就绑定了；多胎各填各的' }));
+    wrap.appendChild(h('div', { class: 'bc-hint', text: '同卵组：同一组里的孩子是一个基因组，性别 / 种族 / 显性隐性 / 天赋 / 致孕方默认一致；改分组只改谁跟谁一组，已经写好的内容不会重写，也不会重掷' }));
     wrap.appendChild(h('div', { class: 'bc-hint', text: '孕期：人类留空就行（系统按 280 天算）。人外要自己填，按你设定里那个种族的孕期长度填，例如 12-15 个月。预产期只有剧情明确写了才填，平时留空由系统算' }));
 
     rebuild();
+    // 打开时**别写**（没有胎儿就别把「未加载 / 空」改成「无」）—— 只有真有孩子才同步一次 ✓
+    if (kids.length) sync();
+    else preview.textContent = '还没有胎儿。点下面「＋ 添加一个胎儿」';
     return wrap;
 }
 
@@ -4942,20 +5076,19 @@ function openChildrenEditor() {
             const fetusProxy = {
                 get d6() { return fetusHolder.value; },
                 set d6(v) {
-                    const before = String(t.profile?.d6 ?? '');
                     fetusHolder.value = String(v ?? '');
                     if (!t.profile || typeof t.profile !== 'object') t.profile = {};
                     t.profile.d6 = fetusHolder.value;
-                    // ★ 2026-10-23（需求方：只是改了性别，插件应该继续接管）——
-                    //   d6 是插件管的字段：这里先按"手改"记一笔，紧接着把性别同步回判定、
-                    //   并把这一格交回插件（下一轮照常重写头/性别/致孕方，种族与描述素材保留 ✓）
-                    try { setProfileFix(t.key, 'd6', fetusHolder.value, before); } catch { /* 忽略 */ }
-                    try { syncPlanSexesFromD6(); } catch { /* 忽略 */ }
+                    // ★ 2026-12-08：自己填的胎儿**当场收成判定**（几个 / 各自性别 / 分组），
+                    //   一个骰子都不掷；这一格也不再冻结（判定已经锁住内容，生长句照常走 ✓）
+                    try { adoptFetusFromD6(t.key); } catch { /* 忽略 */ }
+                    try { syncFetusFromD6(t.key); } catch { /* 忽略 */ }
+                    try { clearProfileFix(t.key, 'd6', { silent: true }); } catch { /* 忽略 */ }
                     commit();
                 },
             };
             body.appendChild(section('胎儿（还在肚子里）',
-                buildFetusEditor(fetusHolder, fetusProxy),
+                buildFetusEditor(fetusHolder, fetusProxy, { key: t.key }),
                 // ★ 卵群那种（几十上百枚）就在这儿按批填 ——
                 //   我说的是这个✓（共用同一个编辑器 ✓）
                 buildSourceEditor(t.key, () => { try { commit(); } catch { /* 忽略 */ } }),
@@ -5061,8 +5194,10 @@ function openChildrenEditor() {
                 {
                     help: [
                         '这一段就是「数据项六 · 胎儿状态」那一格，跟「改数值」里那一份是同一份数据，两边都能改 ✓',
-                        '没怀孕时这一格是「无」；要手造一胎就在这儿填（下一轮插件 API 会按判定结果重写它）',
-                        '你在这儿改性别，会同步回判定、继续由插件管：插件下一轮照常重写头部、性别和致孕方，你写的种族、发育描述、孕期这些素材会保留',
+                        '没怀孕时这一格是「无」；要手造一胎就在这儿填（填完就记成这一胎的判定：几个、各自性别、怎么分组，不会重掷）',
+                        '「几胎」「同卵 / 异卵」由下面每个孩子选的分组自动生成，这一段不用自己写；你只写孕周和描述',
+                        '同卵组：一组里的孩子是一个基因组，性别 / 种族 / 显性隐性 / 天赋 / 致孕方默认一致；组里不一致时只提示一句，不会替你改',
+                        '改分组只改谁跟谁一组，已经写好的显性外貌、隐性携带、天赋、强度一个字都不动，也不会重新掷',
                         '每胎的孕期：人类留空就行（系统按 280 天算）；人外要自己填，按你设定里那个种族的孕期长度填，例如 12-15 个月',
                         '「显性外貌 / 隐性携带 / 天赋」在界面上是三格分开填的，写进数据里也都还在这同一段括号里（格式跟原来一模一样）✓',
                         '天赋那一格是一整句话，按系统掷出的档位写；想重掷或手选档位，点「重掷天赋与来源」：窗口里重掷不花调用，点「按现在的结果重写」才会发一次短请求（会花一次调用）',
@@ -5985,6 +6120,11 @@ function openFieldEditor(focusKey) {
                 if (before === after) continue;
                 try { setProfileFix(t.key, f.key, after, before); } catch { /* 记不上也不该挡保存 ✓ */ }
             }
+            // ★ 2026-12-08：这一趟改过「数据项六」⇒ 把数量 / 性别 / 分组收进判定
+            //   （还没判过的档就当场建一份，不重掷；建好之后撤销那一格的手改冻结 ✓）
+            if (String(profileAtOpen.d6 ?? '') !== String(draft.d6 ?? '')) {
+                try { syncPlanSexesFromD6(); } catch { /* 忽略 */ }
+            }
             refreshRaw({ force: true });
             commit();
             // ★ 同理：改完数值把**最后一楼**那份快照的面板文字一起更新，并重画楼层面板 ✓
@@ -5997,7 +6137,11 @@ function openFieldEditor(focusKey) {
             if (dp && dp.ok) {
                 try { dateMsg = dateSave(dp) || ''; } catch (e) { console.warn('[Bodycord] 保存剧情日期失败', e); }
             }
-            const lockedCount = FIELD_DEFS.filter((f) => String(profileAtOpen[f.key] ?? '') !== String(draft[f.key] ?? '')).length;
+            // ★ 2026-12-08：只数**还锁着的**格 —— 「数据项六」改完就收进判定了，不算"先听你的" ✓
+            const lockedCount = FIELD_DEFS
+                .filter((f) => String(profileAtOpen[f.key] ?? '') !== String(draft[f.key] ?? ''))
+                .filter((f) => { try { return isProfileFieldFixed(t.key, f.key); } catch { return false; } })
+                .length;
             // ★ 2026-11-15：这一趟真改过东西 ⇒ 打上"玩家手改"时间戳（推演那边靠它保命）
             noteManualEditIfChanged();
             const baseMsg = lockedCount

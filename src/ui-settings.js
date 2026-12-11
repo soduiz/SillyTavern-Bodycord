@@ -37,7 +37,7 @@ import { PARAM_SPECS, readParams, writeParams } from './params.js';
 // ⚠️ import 的花括号里**不许写注释**（imports 测试的解析器会把注释当成标识符 ✗）——
 //   所以"为什么引这两个"写在这儿：内嵌「子宫底图」那六档槽位要用 ✓
 import {
-    targetList, displayName, createTarget, removeTarget, setActive, state,
+    targetList, displayName, createTarget, createTargetAndTrack, removeTarget, setActive, state,
     lightTargetList, setTargetLight,
     setTrackMode, trackModeOf, estrusTargets, estrusInfoOf, isTargetLoose,
     resetAllKeepUser, commit, userLabel, filterTargets,
@@ -1475,11 +1475,12 @@ function targetSection(container, onChange) {
     const add2 = () => {
         const name = draft2.trim();
         if (!name) return;
-        createTarget(name);
         // ★ 2026-11-13：跟面板「联系人」添加、上面那两个名字输入框写成同一件事 ——
         //   以前这里只建了档 ⇒ 指定对象模式下这个人**永远不会进推演**，
         //   界面上还显示"已添加"，玩家看不出来 ✗（名字/多人两档才有名单，其余档不动）
-        addToTargetNames(name);
+        // ★ 2026-12-11：这两步收进 `createTargetAndTrack`（面板顶栏那个输入框也走它）——
+        //   两个入口各写一份迟早走岔（这次就是面板那条漏了写名单 ✓）
+        createTargetAndTrack(name);
         input2.value = '';
         draft2 = '';
         onChange?.(true);

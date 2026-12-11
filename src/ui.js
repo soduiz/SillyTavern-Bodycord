@@ -20,7 +20,7 @@ import { MODULES } from './modules.js';
 //   打错字会静默存下来、年龄那行悄悄消失（做了没反馈 ✗）
 import { parseFictionDate, formatFictionDate, calendarSummary, diffDays, addDays } from './fiction-date.js';
 import {
-    targetList, displayName, state, setActive, commit, createTarget, inRealChat, MAX_SNAPSHOTS,
+    targetList, displayName, state, setActive, commit, createTarget, createTargetAndTrack, inRealChat, MAX_SNAPSHOTS,
     measureSnapshots,
     bodyLockOf, canBePregnantTarget, cycleModeBadgeOf, isUserKey, USER_KEY, userSelfLabel, userLabel, actorLabel,
     identOf, trackingRoster, candidateInfo, filterTargets, targetPatchCount,
@@ -117,6 +117,8 @@ const FIELD_DEFS = [
 
 let els = null;
 let statusViews = [];       // 悬浮窗里一个 + 聊天内嵌一个（可能只有一个）
+// 「追踪中」那排名字（名字栏）上一次画的是哪份名单 —— 见 refreshAll 里的指纹比对
+let rosterSig = null;
 let busy = false;
 let clockTimer = null;
 let watcherTimer = null;
@@ -551,7 +553,11 @@ export class StatusView {
             if (previewMode) return;
             const name = draft.trim();
             if (!name) return;
-            createTarget(name);
+            createTargetAndTrack(name);
+            // ★ 2026-12-11：跟设置页「添加对象」写成同一件事 ——
+            //   以前这里只建档、**不写进「指定名单」** ⇒ 指定一位 / 多位模式下
+            //   从这儿加的人永远不进推演，界面上还看不出来（档案在、名单里没有）✗
+            //   （「只追你自己」那档写名单不生效，是模式决定的 ✓）
             setActive(name);
             input.value = '';
             draft = '';
@@ -1581,7 +1587,7 @@ export function resetLyricCfgAndApply() { return resetLyricCfg(); }
  *   · `manifest.json` 的 `version` 也写成同一个完整串（酒馆扩展卡片上显示的就是它）✓
  */
 export const PLUGIN_VERSION = '2.8';
-export const BUILD_STAMP = '2026-12-08-4';
+export const BUILD_STAMP = '2026-12-11-1';
 /** 界面上给人看的完整版本串：`1.0（构建号）` */
 export const BUILD_LABEL = PLUGIN_VERSION + '（' + BUILD_STAMP + '）';
 
@@ -6547,10 +6553,42 @@ export function refreshAll(opts = {}) {
     //   再把 host 清空 —— iframe 一销毁，里面正在放的音乐就断了 ✗。
     //   既然外壳不随聊天页变化，就别动它；数据由下面的 refreshRaw + update 刷新。
     try { refreshRaw({ force: opts.force === true }); } catch (e) { console.warn('[Bodycord] 重建面板文字失败', e); }
+    // ★ 2026-12-11：名字栏（「追踪中」那排）只在 render() 里建 ⇒
+    //   加人 / 删人 / 换追踪模式 / 轻档转正 / 自动升档之后，数据变了但那排名字还是旧的
+    //   （症状：档案在、推演能跑、设置页也有「上次推演」，可面板顶上只有「本人」，
+    //    点不到新加的人 ⇒ 看着像"加的人不见了"|✗）。
+    //   ⇒ 每次刷新比一次"名单指纹"，变了才整块重画（没变就一个字不动 ✓）
+    try {
+        const sig = rosterUiSignature();
+        if (rosterSig === null) rosterSig = sig;
+        else if (sig !== rosterSig) { rosterSig = sig; rebuildStatusViews(); }
+    } catch (e) { console.warn('[Bodycord] 名单变了以后重画名字栏失败', e); }
     syncPresentation();
     for (const v of statusViews) v.update();
     // 诊断面板开着的话顺手刷新，免得看到的是过期状态
     try { refreshDiag(); } catch { /* 忽略 */ }
+}
+
+/**
+ * 「追踪中」那排名字（以及它要不要出现）取决于什么 —— 拼成一份可比较的指纹。
+ *
+ * 指纹只装**决定那排名字长相**的东西：追踪模式 / 要不要追本人 / 指定名单 / 每个人的名字与档位。
+ * 故意**不装** `active`（当前在看谁）—— 切人是 `update()` 改个高亮，不该整块重画 ✓
+ * （重画一次会重建 DOM，虽然 iframe 不重载，但没必要每点一下名字就重来 ✓）
+ */
+export function rosterUiSignature() {
+    try {
+        const s = settings();
+        const parts = [
+            String(s.targetMode || ''),
+            s.trackUser === false ? '0' : '1',
+            (s.targetNames || []).map((x) => String(x)).join('\u0001'),
+        ];
+        for (const t of targetList()) {
+            parts.push(`${t.key}\u0002${t.name}\u0002${trackModeOf(t.key)}`);
+        }
+        return parts.join('\u0003');
+    } catch { return ''; }
 }
 
 /** 兼容旧调用 */
@@ -6642,6 +6680,8 @@ function applyPreviewToViews() {
 
 export function rebuildStatusViews() {
     for (const v of statusViews) v.render();
+    // 刚按现在的名单画过 ⇒ 记下指纹（紧跟着的那次 refreshAll 就不用再重画一遍 ✓）
+    try { rosterSig = rosterUiSignature(); } catch { /* 忽略 */ }
 }
 
 /**

@@ -1580,6 +1580,25 @@ export function createTarget(name, opts = {}) {
     return s.targets[key];
 }
 
+/**
+ * 「手动加一个要追踪的人」＝ 建档 ＋ 写进「指定名单」，两个入口共用这一处。
+ *
+ * ★ 2026-12-11（玩家反馈：手动加进来的人能推演，但面板上找不到她）——
+ *   面板顶栏那个「＋ 加一个要追踪的角色名」以前只建档、不写名单 ⇒
+ *   指定一位 / 指定多位模式下，从那儿加的人**永远不进推演**，界面上还看不出来
+ *   （设置页的「添加对象」两件事都做了 ⇒ 两个入口结果不一样 ✗）。
+ *   ⚠️ 「只追你自己」这一档写名单是不生效的（模式决定，不是漏写）——
+ *      那种情况照样建档，玩家换模式后就能追 ✓
+ * @returns {object|null} 建出来的对象（同名已存在时返回已有那个）
+ */
+export function createTargetAndTrack(name) {
+    const t = createTarget(name);
+    if (t) {
+        try { addToTargetNames(String(name || '').trim()); } catch { /* 名单写不进去也别把人丢了 */ }
+    }
+    return t;
+}
+
 export function removeTarget(key) {
     const s = state();
     delete s.targets[key];

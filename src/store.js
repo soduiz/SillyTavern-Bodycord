@@ -5898,6 +5898,41 @@ export function restoreCheckpoint() {
     return floor;
 }
 
+/**
+ * 删掉一层之后，把账本退回到「这一楼推演之前」。
+ *
+ * 什么时候才退：**被删的是最新一层推演** —— 它后面已经没有任何楼层快照
+ *   （回滚点只是存档点，撤销过推演之后可能还在，不能拿它当「后面还有活的账」的判据）。
+ *   删更早的楼层（例如总结之后清理旧楼）时，后面的账还在用，整份退回去会把它们抹掉，
+ *   所以这时只清这一楼自己的记录，账本不动（返回 did:false）。
+ * 用哪一份：这一楼的回滚点优先；没有它时，只要检查点记的正是这一楼，就用检查点那份。
+ * 为什么要退：注入给主 API 的「上一轮状态」读的就是现在这份账；只删快照不退账的话，
+ *   删除之后生成出来的正文仍然按被删那一楼的结果来写。
+ */
+export function rollbackLedgerForDeletedFloor(floor) {
+    const s = state();
+    const f = Number(floor);
+    if (!Number.isFinite(f) || f < 0) return { did: false };
+    const snaps = Array.isArray(s.snapshots) ? s.snapshots : [];
+    if (snaps.some((x) => Number(x?.messageIndex) > f)) return { did: false, reason: 'later-snapshot' };
+    const pts = Array.isArray(s.rollbackPoints) ? s.rollbackPoints : [];
+    const p = pts.find((x) => Number(x?.floor) === f);
+    let data = (p && p.data) ? p.data : null;
+    let from = p ? 'rollbackPoints' : '';
+    if (!data && s.checkpoint && Number(s.checkpoint.floor) === f && s.checkpoint.data) {
+        data = s.checkpoint.data;
+        from = 'checkpoint';
+    }
+    if (!data) return { did: false, reason: 'no-point' };
+    // applyStateData 在冻结期会按「现在这份」保留怀孕对象、不完整套用记录；
+    // 删楼回退要的是这一楼之前那份原样，所以先摘掉冻结标记，套完再放回去。
+    const hold = s.conceiveHold === true;
+    if (hold) delete s.conceiveHold;
+    applyStateData(data);
+    if (hold) { state().conceiveHold = true; commit(); }
+    return { did: true, floor: f, from };
+}
+
 // ---------------------------------------------------------------------------
 // ★★ 候选记录（备选回复）
 //

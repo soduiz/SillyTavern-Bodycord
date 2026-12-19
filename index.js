@@ -11,7 +11,7 @@
 import { initST, getEventSource, getEventTypes, getCtx, renderTemplate, toast, installSaveFlushHooks } from './src/st.js';
 import { createGenGate } from './src/gen-gate.js';
 import { settings, save, sanitizeModuleExclusivity, currentApi } from './src/settings.js';
-import { ensureBaseTargets, state, commit, targetList, displayName, clearCandidateRecords, dropSnapshotsOfFloor, pruneOrphanSnapshots, syncFloorIds, resolveDeletedFloor, migrateFloorIndices, rekeyEditedFloor, healConceiveHold, repairFetusPending, recoverEventAchievementsFromLastRaw, syncPlanSexesFromD6, repairHeritageRetry } from './src/store.js';
+import { ensureBaseTargets, state, commit, targetList, displayName, clearCandidateRecords, dropSnapshotsOfFloor, pruneOrphanSnapshots, syncFloorIds, resolveDeletedFloor, migrateFloorIndices, rollbackLedgerForDeletedFloor, rekeyEditedFloor, healConceiveHold, repairFetusPending, recoverEventAchievementsFromLastRaw, syncPlanSexesFromD6, repairHeritageRetry } from './src/store.js';
 import { runJudge, refreshRaw, restoreCachedCandidate } from './src/judge.js';
 import { forceReResolveAvatar } from './src/bodycord.js';
 import { rebuildInjection, clearInjection } from './src/prompt.js';
@@ -433,18 +433,24 @@ function bindEvents() {
         try {
             const idx = resolveDeletedFloor(reported);
             if (idx < 0) { console.warn('[Bodycord] 认不出被删的是哪一楼，这次不动按楼层存的东西'); return; }
+            // ★ 被删的是最新一层推演 ⇒ 先把账本退回这一楼之前（注入 / 面板 / 下一次推演都用这一份）
+            const rb = rollbackLedgerForDeletedFloor(idx);
             const n = clearCandidateRecords(idx);
             const sn = dropSnapshotsOfFloor(idx);
             const moved = migrateFloorIndices(idx);
             // ★ 兜底：按指纹再审一遍（事件认错楼层 / 落盘被守卫挡住时也能清掉幽灵快照 ✓）
             try { pruneOrphanSnapshots(); } catch { /* 忽略 */ }
             const bits = [];
+            if (rb.did) bits.push('账本退回这一楼之前');
             if (n) bits.push('作废候选记录 ' + n + ' 条');
             if (sn) bits.push('删掉这一楼的时光机快照 ' + sn + ' 条');
             if (moved.excluded) bits.push('挪「不参与推演」标记 ' + moved.excluded + ' 处');
             if (moved.floors) bits.push('挪候选楼层 ' + moved.floors + ' 个');
             if (moved.snapshots) bits.push('挪快照楼层号 ' + moved.snapshots + ' 条');
             console.log(`[Bodycord] 第 ${idx} 楼被删了（酒馆给的数是 ${reported}）` + (bits.length ? '：' + bits.join('、') : ''));
+            // ★ 账本 / 记录变了 ⇒ 注入与面板都要当场换到这一份（只重算提示、下一次重新生成时 GENERATION_STARTED 已经先跑过一轮旧的）
+            try { rebuildInjection(); } catch (e) { console.warn('[Bodycord] 删楼后重建注入失败', e); }
+            try { refreshAll(); } catch (e) { console.warn('[Bodycord] 删楼后刷新面板失败', e); }
         } catch (e) { console.warn('[Bodycord] 处理「消息被删除」出错', e); }
         // ★ 少了一楼 ⇒ 「这一楼待推演」可能不用亮了（或刚亮的该灭）⇒ 当场重算一次 ✓
         try { refreshStatusHints(); } catch { /* 忽略 */ }

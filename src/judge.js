@@ -3801,7 +3801,12 @@ export async function runJudge({ signal = null, force = false, rejudge = [], all
                 const manualOv = (() => { try { return captureManualOverlay(); } catch { return null; } })();
                 const back = restoreCheckpoint();
                 if (manualOv) { try { restoreManualOverlay(manualOv); } catch { /* 忽略 */ } }
-                if (back !== null) console.log('[Bodycord] 这一楼换了内容，已回滚到它之前的状态（楼层 ' + back + '）');
+                if (back !== null) {
+                    console.log('[Bodycord] 这一楼换了内容，已回滚到它之前的状态（楼层 ' + back + '）');
+                    // 删楼作废了那一楼的回滚点；这一楼重新算出来之后要再记一份，
+                    // 否则新推出来的这一楼在时光机里退不回去。
+                    try { rememberRollbackPoint(judgeFloor, judgeSwipe); } catch { /* 忽略 */ }
+                }
                 // ★★ 2026-10-23（需求方报：刚着床内视图就有胚胎 —— 追下去挖出来的洞）——
                 //   `restoreCheckpoint()` 走的是「整份套用状态」，它会把 `targets` 换成
                 //   解析出来的**新对象** ⇒ 手里这份 `roster` 全成了旧引用。

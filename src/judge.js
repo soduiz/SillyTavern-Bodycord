@@ -3659,10 +3659,38 @@ export function sexTimesOf(ev) {
 }
 
 /**
+ * 这一楼现在点「推演这一楼」会不会被手改保护拦下（只判断，不改任何东西）。
+ * 判据跟 runJudge() 里那段手改保护同一条：这一楼有候选记录、检查点正是这一楼的，
+ *   而且玩家在它算完之后手改过。
+ * 给界面用：先问玩家"保留手改不重算"还是"重推这一楼"，别只弹一句指路的提示。
+ * @param {{floor?:number|null}} [opts] 传了 floor（补推 / 指定楼层）⇒ 那条路本来就不拦
+ * @returns {{floor:number, editSeq:number, candSeq:number}|null}
+ */
+export function manualEditHoldInfo({ floor = null } = {}) {
+    try {
+        if (floor !== null && floor !== undefined && floor !== '') return null;
+        const judgeFloor = safeLastMessageIndex();
+        if (!(judgeFloor >= 0)) return null;
+        const judgeHash = hashText(lastMessageText(null));
+        if (!judgeHash) return null;
+        const cpNow = checkpointInfo();
+        const editSeq = manualEditSeq();
+        const candNow = getFloorCandidate(judgeFloor, judgeHash);
+        if (cpNow && cpNow.floor === judgeFloor && candNow
+            && editSeq > 0 && editSeq > (Number(candNow.seq) || 0)) {
+            return { floor: judgeFloor, editSeq, candSeq: Number(candNow.seq) || 0 };
+        }
+    } catch { /* 判不出来按不会拦处理，后面照常走 */ }
+    return null;
+}
+
+/**
  * 跑一次状态推演
+ * @param {object} [opts]
+ * @param {boolean} [opts.manualRecompute] 玩家在手改保护那一步明确选了「重推这一楼」⇒ 放过手改保护、真的重算（手改层照旧套回去）
  * @returns {Promise<{ok:boolean, error?:string, updated?:string[], usage?:object|null, raw?:string, log?:string}>}
  */
-export async function runJudge({ signal = null, force = false, rejudge = [], allowNoSystemFloor = false, floor = null } = {}) {
+export async function runJudge({ signal = null, force = false, rejudge = [], allowNoSystemFloor = false, floor = null, manualRecompute = false } = {}) {
     const s = settings();
     if (!s.enabled) return { ok: false, error: '插件总开关是关的' };
 
@@ -3737,7 +3765,7 @@ export async function runJudge({ signal = null, force = false, rejudge = [], all
     //   ⇒ 判据：这一楼**已经算成功过**（有它的候选记录）＋ 之后玩家亲手改过 ＋ 不是"重判"
     //      ⇒ 不回滚、不重算，保留玩家改完的这一份（改数值那边已经把面板文字同步过了）
     //   ⚠️ 正文换了（指纹变了）/ 点了「按新设定重判」/ 补推 ⇒ 照常重算 ✓
-    if (!hasBackfill && !rejudgeKeys.length) {
+    if (!hasBackfill && !rejudgeKeys.length && !manualRecompute) {
         try {
             const cpNow = checkpointInfo();
             const editSeq = manualEditSeq();
@@ -3761,7 +3789,7 @@ export async function runJudge({ signal = null, force = false, rejudge = [], all
 
     // ① 这一条候选已经算过 ⇒ 读记录，走人（一次调用都不发）
     //   ⚠️ 带重判名单时**不许走这条捷径**：读出来的记录正是"按旧设定算的那份" ✗
-    if (!hasBackfill && !force && !rejudgeKeys.length && judgeFloor >= 0 && judgeHash) {
+    if (!hasBackfill && !force && !rejudgeKeys.length && !manualRecompute && judgeFloor >= 0 && judgeHash) {
         try {
             const cand = getFloorCandidate(judgeFloor, judgeHash);
             if (cand) {

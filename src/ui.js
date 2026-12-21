@@ -55,7 +55,7 @@ import {
 } from './store.js';
 // 2026-11-01：上面那排是改数值里的「剧情日期」要用的（直接写时间轴那套现成接口，别另造 ✓）。
 //   ⚠️ 这类说明只能写在 import 的**外面**：括号里出现注释会被 imports 那套自测当成"导入了一个叫 // 的东西" ✗
-import { runJudge, refreshRaw, lastJudgePrompt, rollHeritageNow, ensureGestationDates } from './judge.js';
+import { runJudge, refreshRaw, lastJudgePrompt, rollHeritageNow, ensureGestationDates, manualEditHoldInfo } from './judge.js';
 import { wiStatus } from './wi.js';
 // ★ 被排除的角色卡（口径见 src/cardexclude.js 顶上那段）
 //   · `isCardExcluded()`      现在这张卡是不是被排除了
@@ -1587,7 +1587,7 @@ export function resetLyricCfgAndApply() { return resetLyricCfg(); }
  *   · `manifest.json` 的 `version` 也写成同一个完整串（酒馆扩展卡片上显示的就是它）✓
  */
 export const PLUGIN_VERSION = '2.8';
-export const BUILD_STAMP = '2026-12-19-1';
+export const BUILD_STAMP = '2026-12-21-1';
 /** 界面上给人看的完整版本串：`1.0（构建号）` */
 export const BUILD_LABEL = PLUGIN_VERSION + '（' + BUILD_STAMP + '）';
 
@@ -5517,7 +5517,7 @@ function openFieldEditor(focusKey) {
         width: 860,
         // ★ 减密度：弹窗里也走「？」（改数值和时光机弹窗也需要 ✓）
         help: [
-            '改完点保存，立刻反映到状态面板上。之后这一楼再点推演也会保留你改的这份（不会拿这一楼之前的账把手改冲掉）；真正的下一楼推演会以你改过的内容为起点',
+            '改完点保存，立刻反映到状态面板上。之后这一楼再点推演会问你：保留手改不重算，还是重推这一楼（重推会按这一楼的正文重新推演，你手改过的数值格仍按你的来）；下一楼推演会以你改过的内容为起点',
             '最上面那块「剧情日期」和它下面的「时间跳跃与修正」动的是「整条时间轴」（一个聊天只有一根），不是当前这个人一个人的；这两块各有自己的按钮，点了就生效，不用等这个弹窗的保存',
             '「数据项六 · 胎儿状态」那一格下面可以按每个胎儿单独填（种族 / 性别 / 致孕方 / 孕期 / 预产期），不用自己记那串格式；已经出生的孩子在悬浮球菜单的「胎儿 / 孩子」里',
             '敏感带那一块改的是这个人当前的敏感带值，不是「初始设定」；初始设定在设置 → 规则补丁 → 敏感带初始设定里',
@@ -6278,17 +6278,42 @@ async function doJudge(rejudge = [], opts = {}) {
         // ★ 补推（2026-10-21）：楼层那颗「补推这一楼」会递一个楼层号进来 ——
         //   有它就推那一楼（快照也记那一楼），没有就还是"推最后一楼" ✓
         const bfFloor = (opts && opts.floor !== null && opts.floor !== undefined) ? Number(opts.floor) : null;
+        // ★ 这一楼手改过：先问玩家要保留手改，还是重推这一楼。
+        //   以前这里直接跳过重算，只弹一句去设置页找「按新设定重判」的提示：那个按钮不在设置页
+        //   （在悬浮球菜单的角色基础信息里），而且是"改过对象设定"的补救，跟"改完数值想把这一楼重推一遍"对不上。
+        //   ⇒ 把选择放在玩家刚点的动作上：不重算 / 重推这一楼，两条路都说得清 ✓
+        let manualRecompute = false;
+        if (!rejudgeKeys.length && bfFloor === null) {
+            const hold = (() => { try { return manualEditHoldInfo(); } catch { return null; } })();
+            if (hold) {
+                const yes = await askConfirm({
+                    title: '这一楼你手改过',
+                    msg: '这一楼推演过之后，你又手动改过数据。\n\n'
+                        + '重推会先退回这一楼推演之前再重算：你手改过的数值格和状态条文字仍按你的来，不会被推演覆盖。\n'
+                        + '其余你手动改过的（比如手加的痕迹、手动补录的记录、改过的周期日和日期）会回到这一楼推演之前的样子。\n\n'
+                        + '只想保留手改，就点下面另一颗。',
+                    okText: '重推这一楼',
+                    cancelText: '保留手改，不重算',
+                });
+                if (!yes) {
+                    window.toastr?.info?.('已保留你的手改，没有重推');
+                    return;
+                }
+                manualRecompute = true;
+            }
+        }
         const r = await runJudge({
             signal, force: true, rejudge: rejudgeKeys,
             allowNoSystemFloor: !!(opts && opts.allowNoSystemFloor),
             floor: bfFloor,
+            manualRecompute,
         });
         if (r.ok) {
             const names = (r.updated || []).join('、') || '无变化';
             // ★ 2026-11-15：这一楼已经算过、之后玩家手改过 ⇒ 推演**故意不重算**
             //   （重算会先回滚到"这一楼之前"，把刚改的全冲掉）⇒ 说清是保留了手改，不是没跑 ✓
             if (r.keptManual) {
-                window.toastr?.info?.('这一楼你已经手改过：保留了你的改法，没有重算（要按新设定重算，用设置页的「按新设定重判」）');
+                window.toastr?.info?.('这一楼你已经手改过：保留了你的改法，没有重算');
             } else {
                 window.toastr?.success?.(
                     rejudgeKeys.length ? `已按新设定重判：${names}`

@@ -1069,8 +1069,11 @@ function placeReminderBubble() {    const box = reminderBubble;
         let top = r.top + (r.height / 2) - (bh / 2);
         left = Math.max(8, Math.min(left, vw - bw - 8));
         top = Math.max(8, Math.min(top, vh - bh - 8));
-        box.style.left = Math.round(left) + 'px';
-        box.style.top = Math.round(top) + 'px';
+        // ★ 值没变就别写回 style（心跳每 1.2 秒都经过这里；写回会把排版标脏，下一次量位置就变成强制重排）
+        const lx = Math.round(left) + 'px';
+        const ty = Math.round(top) + 'px';
+        if (box.style.left !== lx) box.style.left = lx;
+        if (box.style.top !== ty) box.style.top = ty;
     } catch { /* 忽略 */ }
 }
 
@@ -1587,7 +1590,7 @@ export function resetLyricCfgAndApply() { return resetLyricCfg(); }
  *   · `manifest.json` 的 `version` 也写成同一个完整串（酒馆扩展卡片上显示的就是它）✓
  */
 export const PLUGIN_VERSION = '2.8';
-export const BUILD_STAMP = '2026-12-21-1';
+export const BUILD_STAMP = '2026-12-21-2';
 /** 界面上给人看的完整版本串：`1.0（构建号）` */
 export const BUILD_LABEL = PLUGIN_VERSION + '（' + BUILD_STAMP + '）';
 
@@ -3709,7 +3712,8 @@ function buildPanelShell() {
 //   ⚠️ 教训：这个函数是**用 `els.clock` 引用元素**的 ⇒ 只 grep `bc-clock` 这个名字**搜不到它** ✗
 //      （会误判成"全仓没有一处给它填内容" ✗）
 function tickClock() {
-    if (!els?.clock) return;
+    const el = els?.clock;
+    if (!el) return;
     // ⚠️ 写成 `inRealChat()`（**有正文的聊天** ✗）就会让聊天页面也显示它 ⇒
     //   **刚开、还没写正文的聊天**会被判成"不在聊天" ⇒ 钟照样显示 ✓
     //   ⇒ 换成 `inChatPage()`（**只要有聊天 id 就算在聊天页** ✓）—— 这正是项目里记过的那条坑：
@@ -3717,16 +3721,22 @@ function tickClock() {
     // ★★ 2026-10-28：**被排除的角色卡是个例外** —— 那个卡里没有推演、标题栏也不会有
     //   「这一楼待推演」，右上角空着；需求方要看现实时间就从这儿给 ✓
     //   （正常卡里照旧藏起来：聊天里那块位置留给推演状态，概览里另有时间 ✓）
+    // ★★ 每一轮定时器都调这里 ⇒ **只写真的变了的值**：
+    //   原来不管变没变都写一遍 textContent / style.display，等于每一下都把整页排版标脏，
+    //   紧接着别处一量位置就成了强制同步排版（长聊天里一次几十毫秒）✗
+    const cache = el._bcClockCache || (el._bcClockCache = { display: null, text: null, title: null });
     if (inChatPage() && !isCardExcluded()) {
-        els.clock.textContent = '';
-        els.clock.style.display = 'none';
+        if (cache.text !== '') { el.textContent = ''; cache.text = ''; }
+        if (cache.display !== 'none') { el.style.display = 'none'; cache.display = 'none'; }
         return;
     }
-    els.clock.style.display = '';
     const d = new Date();
     const pad = n => String(n).padStart(2, '0');
-    els.clock.textContent = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-    els.clock.title = `现实时间 ${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${d.getHours()}:${pad(d.getMinutes())}`;
+    const text = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const title = `现实时间 ${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${d.getHours()}:${pad(d.getMinutes())}`;
+    if (cache.display !== '') { el.style.display = ''; cache.display = ''; }
+    if (cache.text !== text) { el.textContent = text; cache.text = text; }
+    if (cache.title !== title) { el.title = title; cache.title = title; }
 }
 
 // ---------------------------------------------------------------------------
@@ -6437,9 +6447,11 @@ export function syncPresentation() {
         if (els.root && !els.root.isConnected) document.body.appendChild(els.root);
     } catch { /* 忽略 */ }
 
-    els.fab.style.display = fabNeeded() ? '' : 'none';
+    // ★ 同一档就不要再写一遍 style（写一样的值也会把排版标脏，后面一量位置就是强制同步排版）
+    const fabDisp = fabNeeded() ? '' : 'none';
+    if (els.fab.style.display !== fabDisp) els.fab.style.display = fabDisp;
     // ★ 球永远落在屏幕里（存档坐标来自别的设备 / 更大的窗口时会跑到屏幕外 ✗）
-    if (!fabDragging) { try { clampFabIntoView(); } catch { /* 忽略 */ } }
+    if (!fabDragging && fabDisp !== 'none') { try { clampFabIntoView(); } catch { /* 忽略 */ } }
 
     // ★ 聊天里不显示了，但**消失得有点慢** ——
     //   因为那个钟**只靠 15 秒一次的定时器**刷 ✗ ⇒ 一进聊天最多要等 15 秒才收起来 ✓
@@ -6899,7 +6911,11 @@ function achToastReservedTop() {
 
 function syncAchToastTop() {
     const host = achToastHostEl();
-    try { host.style.top = achToastReservedTop() + 'px'; } catch { /* 忽略 */ }
+    // ★ 位置没变就别写回 style（这支是 400ms 一次的心跳，写回会把排版标脏）
+    try {
+        const topPx = achToastReservedTop() + 'px';
+        if (host.style.top !== topPx) host.style.top = topPx;
+    } catch { /* 忽略 */ }
     const busy = host.children.length > 0;
     if (busy && !achTopTimer) {
         achTopTimer = setInterval(() => { try { syncAchToastTop(); } catch { /* 忽略 */ } }, 400);
@@ -7945,7 +7961,8 @@ export function clampFabIntoView(fabEl = null) {
     const inView = r.top >= -0.5 && r.left >= -0.5 && r.bottom <= vh + 0.5 && r.right <= vw + 0.5;
     const t = fabClampTarget({
         inView, left: r.left, top: r.top,
-        bw: fab.offsetWidth || 54, bh: fab.offsetHeight || 54, vw, vh, pad: 8,
+        // ★ 宽高已经从同一个 rect 里拿到了，别再读 offsetWidth / offsetHeight（多读一次就多一次排版查询）
+        bw: r.width || 54, bh: r.height || 54, vw, vh, pad: 8,
     });
     if (!t) return;
     // ⚠️ 只改显示、**不改存档**：回到大屏时球还在原来那个位置 ✓

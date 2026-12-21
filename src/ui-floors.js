@@ -33,6 +33,8 @@ import { settings } from './settings.js';
 let bound = false;
 let timer = null;
 let enabled = false;
+// 自上次 removeAll 以来有没有真的画过楼层面板 —— 没画过就不必每 1.2 秒去全页找一遍再删
+let paintedAny = false;
 
 /**
  * ★ 「立刻推演一次」那把钥匙 —— 由 `ui.js` 在定义完 `doJudge` 之后递进来。
@@ -698,7 +700,7 @@ function repaintOne(idx, isUser, node) {
     // ⚠️ buildPanel 可能返回 null（用户层没状态 ⇒ 整行不画）——
     //   无条件 `replaceWith(fresh)` 传 null 会当场抛 ✗ ⇒ 改成"该画才画、
     //   不画就把旧的摘掉"，并且缓存只在真的画了时才记 ✓
-    if (fresh) { if (node && node.parentNode) node.replaceWith(fresh); }
+    if (fresh) { if (node && node.parentNode) node.replaceWith(fresh); paintedAny = true; }
     else if (node && node.parentNode) node.remove();
     if (inputs && fresh) _floorInputs.set(idx, { idx, isUser, inputs });
     else _floorInputs.delete(idx);
@@ -754,6 +756,7 @@ function paintAll() {
         //   那种楼层连"上次画的缓存"一起清掉，别让下一次以为它还在 DOM 里 ✗
         const fresh = buildPanel(idx, isUser, inputs);
         if (fresh) {
+            paintedAny = true;
             if (found.length) found[0].replaceWith(fresh);
             else host.appendChild(fresh);
         } else if (found.length) {
@@ -777,6 +780,7 @@ function removeAll() {
     for (const el of document.querySelectorAll('#chat .bc-floor')) el.remove();
     // DOM 都没了 ⇒ 复用缓存一起清（不然下一次会以为"这一楼还画着"✗）
     _floorInputs.clear();
+    paintedAny = false;
 }
 
 /**
@@ -796,7 +800,8 @@ export function applyFloorPanel(on) {
     //   如果每次都重建，鼠标悬停的高亮状态会被反复清掉 —— 看起来就是「一直在闪」。
     //   所以**状态没变就什么都不做**，只有开关真的翻转时才重画。
     if (next === enabled) {
-        if (!next) removeAll();
+        // ★ 心跳每 1.2 秒都会走到这里。已经关着、而且确实没画过东西 ⇒ 别再去全页查一遍
+        if (!next && (paintedAny || _floorInputs.size)) removeAll();
         return;
     }
 

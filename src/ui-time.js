@@ -622,10 +622,14 @@ export function openTimeMachine({ onClose, onJudge, onDataChanged } = {}) {
     // ---- 推演状态（弹窗盖住了楼层那一行和气泡 ⇒ 这里自己报一档 ✓）----
     // ★★ 2026-10-16（时光机重新推演没有明显提醒）——
     //   判据跟别处共用 `queueState()`，词也用同一份 `judgeBtnSpec` / `judgeRowText`（不许各写一份 ✓）
+    let paintedStatus = null;
     const paintStatus = () => {
-        clear(statusHost);
         let st = '';
         try { st = queueState(); } catch { st = ''; }
+        // ★ 1 秒一次的问询：状态没变就一个字都别动 DOM（清空再重建会把父页面排版标脏）
+        if (st === paintedStatus) return;
+        paintedStatus = st;
+        clear(statusHost);
         if (!st) return;
         const spec = judgeBtnSpec(st);
         statusHost.appendChild(h('div', { class: 'bc-tm-status-txt', text: judgeRowText(st) || '正在推演…' }));

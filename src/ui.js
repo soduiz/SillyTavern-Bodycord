@@ -1081,8 +1081,9 @@ function paintReminderBubble(list) {
     const fab = els?.fab;
     if (!fab) { closeReminderBubble(); return; }
     const keys = list.map((a) => a.key || (String(a.date) + '|' + String(a.note)));
-    const stamp = keys.join('\n') + (bubblePreview ? '|p' : '');    // 同一批就不用重画（每 1.2 秒刷一次，重画会闪 ✓）——只挪一下位置
-    if (reminderBubble && reminderBubble.dataset.keys === stamp) { placeReminderBubble(); return; }
+    const stamp = keys.join('\n') + (bubblePreview ? '|p' : '');    // 同一批就不用重画（每 1.2 秒刷一次，重画会闪 ✓）
+    // ★ 也不在这里量位置：定位只由事件（拖拽 / resize / 重建 / 布局整理）触发，心跳里不读任何 rect
+    if (reminderBubble && reminderBubble.dataset.keys === stamp) return;
     closeReminderBubble();
 
     const s = settings();
@@ -1162,8 +1163,8 @@ function paintJudgeBubble(state) {
     const fab = els?.fab;
     if (!fab) { closeReminderBubble(); return; }
     const stamp = 'judge:' + state;
-    // 同一档就不用重画（心跳 1.2 秒一次，重画会闪 ✓）——只挪一下位置
-    if (reminderBubble && reminderBubble.dataset.keys === stamp) { placeReminderBubble(); return; }
+    // 同一档就不用重画（心跳 1.2 秒一次，重画会闪 ✓）——也不在这里量位置
+    if (reminderBubble && reminderBubble.dataset.keys === stamp) return;
     closeReminderBubble();
 
     const s = settings();
@@ -1443,15 +1444,18 @@ function applyLyricBar() {
     const st = lyricState;
     // 没开 / 还没载入任何一首 ⇒ 不占地方（完全没在放歌时不出现 ✓）
     const show = !!cfg.on && !!st.loaded;
+    const wasShown = !!lyricBar && lyricBar.isConnected && lyricBar.style.display !== 'none';
     if (!show) {
-        if (lyricBar) lyricBar.style.display = 'none';
+        if (lyricBar && lyricBar.style.display !== 'none') lyricBar.style.display = 'none';
         toggleLyricResizeHook(false);      // 不显示就没什么要重算的 ⇒ 把监听解掉 ✓
+        if (wasShown) scheduleLayoutPass();  // 歌词条收起来 ⇒ 番茄钟球不用再躲它了
         return;
     }
     // ⚠️ 扩展被禁用时 `hideUI()` 会把节点 remove 掉 ⇒ 手里那个就脱离文档了，得重建 ✓
     if (lyricBar && !lyricBar.isConnected) { lyricBar = null; lyricApplied = null; }
     if (!lyricBar) lyricBar = buildLyricBar();
     if (lyricBar.style.display === 'none') lyricBar.style.display = '';
+    if (!wasShown) scheduleLayoutPass();   // 刚出现 / 被重建 ⇒ 让番茄钟球重新看一次有没有被挡
     const prev = lyricApplied || (lyricApplied = {});
     const theme = settings().ui.theme || 'light';
     const vision = settings().visionMode === 'large' ? 'large' : 'normal';
@@ -1512,6 +1516,7 @@ function applyLyricBar() {
             if (!Number.isFinite(ax) || !Number.isFinite(ay)) { ax = M; ay = M; }
         }
         lyricAnchor = { key: aKey, x: ax, y: ay, right: rightEdge };
+        scheduleLayoutPass();          // 歌词条换了方向 / 大小 / 档位 ⇒ 其他悬浮层要重新避让
     }
     const posKey = lyricAnchor.x + ',' + lyricAnchor.y + '|' + (lyricAnchor.right ? 'r' : 'l');
     if (prev.pos !== posKey) {
@@ -1590,7 +1595,7 @@ export function resetLyricCfgAndApply() { return resetLyricCfg(); }
  *   · `manifest.json` 的 `version` 也写成同一个完整串（酒馆扩展卡片上显示的就是它）✓
  */
 export const PLUGIN_VERSION = '2.8';
-export const BUILD_STAMP = '2026-12-21-2';
+export const BUILD_STAMP = '2026-12-22-1';
 /** 界面上给人看的完整版本串：`1.0（构建号）` */
 export const BUILD_LABEL = PLUGIN_VERSION + '（' + BUILD_STAMP + '）';
 
@@ -3636,29 +3641,12 @@ function buildPanelShell() {
         'data-tt-mobile-surface': 'fullscreen-window',
     });
 
-    // ★★ 这一格（`#bc-clock`，标题就写着"现实时间"）和它的样式一直都在，
-    //   但**全仓没有任何地方给它填内容** ✗ ⇒ 所以那一格一直是空的（看着就像"没了" ✗）
-    //   ⇒ 建面板时写一次，之后每 20 秒刷一次（就是**这台设备的真实时间** ✓）
-    //   ⚠️ 定时器挂在元素自己身上（`clock._bcTimer`）⇒ 面板重建时先清掉旧的，不会越堆越多 ✓
-    // ★ 给它**预置文字 `--:--`** —— 这一手同时是修法和诊断 ✓✓：
-    //     · 看到 `--:--` ⇒ **元素在 DOM 里**（说明位置没问题），是下面那行刷新没跑起来 ✗
-    //     · 看到 `13:40` ⇒ 全都好了 ✓
-    //     · 还是什么都没有 ⇒ **元素压根没进 DOM** ⇒ 要去查 buildPanelShell 的执行路径 ✗
-    //   （写成**空元素**的话：刷新一旦不跑，它就是个空的、什么都看不见的框 ✓
-    //     ⇒ 先把它变成"看得见的东西" ✓）
+    // ★★ 这一格（`#bc-clock`，标题就写着"现实时间"）的刷新**只走外层 tickClock()**
+    //   （initUI 里调一次、15 秒定时器一次、心跳里再兜一次；它带 inChatPage 判据和
+    //   `_bcClockCache` 去重）。这里**不许再挂自己的定时器** —— 以前挂过一套 20 秒的，
+    //   绕过隐藏判据和缓存直接写 textContent，和外层抢同一个元素。
+    //   预置文字 `--:--`：外层还没刷到时也有东西显示。
     const clock = h('div', { class: 'bc-clock', id: 'bc-clock', title: '现实时间', text: '--:--' });
-    const tickClock = () => {
-        try {
-            const d = new Date();
-            const p2 = (n) => (n < 10 ? '0' : '') + n;
-            clock.textContent = p2(d.getHours()) + ':' + p2(d.getMinutes());
-        } catch { /* 忽略 */ }
-    };
-    tickClock();
-    try {
-        if (clock._bcTimer) clearInterval(clock._bcTimer);
-        clock._bcTimer = setInterval(tickClock, 20000);
-    } catch { /* 忽略 */ }
 
     // 顶部只留：品牌 + 齿轮 + 关闭。
     // 原来那排「状态 / 骰子 / 设置」标签撤了 ——
@@ -6442,16 +6430,20 @@ export function syncPresentation() {
 
     // ★ 有的宿主（TT 之类的手机壳 / 主题脚本）会重建 body 里的东西，把我们挂的节点摘掉 ⇒
     //   球和面板一旦脱离文档就**永远看不见**、也没有任何报错 ✗ ⇒ 心跳里发现掉了就挂回去 ✓
+    let reattached = false;
     try {
-        if (!els.fab.isConnected) document.body.appendChild(els.fab);
+        if (!els.fab.isConnected) { document.body.appendChild(els.fab); reattached = true; }
         if (els.root && !els.root.isConnected) document.body.appendChild(els.root);
     } catch { /* 忽略 */ }
 
-    // ★ 同一档就不要再写一遍 style（写一样的值也会把排版标脏，后面一量位置就是强制同步排版）
+    // ★ 同一档就不要再写一遍 style（写一样的值也会把排版标脏）
     const fabDisp = fabNeeded() ? '' : 'none';
-    if (els.fab.style.display !== fabDisp) els.fab.style.display = fabDisp;
-    // ★ 球永远落在屏幕里（存档坐标来自别的设备 / 更大的窗口时会跑到屏幕外 ✗）
-    if (!fabDragging && fabDisp !== 'none') { try { clampFabIntoView(); } catch { /* 忽略 */ } }
+    const fabDispChanged = els.fab.style.display !== fabDisp;
+    if (fabDispChanged) els.fab.style.display = fabDisp;
+    // ★★ 心跳里**不量任何位置**：读 getBoundingClientRect 在有排版变更时同样会触发强制同步排版
+    //   （值没变不写只解决了"写"，"读"还是得靠这里不读）。球的位置改由事件驱动：
+    //   开局 / 尺寸变化 / 节点被摘掉重挂 / 显示档切换 / 主题字号变化，统一进 scheduleLayoutPass()
+    if (reattached || (fabDispChanged && fabDisp !== 'none')) scheduleLayoutPass();
 
     // ★ 聊天里不显示了，但**消失得有点慢** ——
     //   因为那个钟**只靠 15 秒一次的定时器**刷 ✗ ⇒ 一进聊天最多要等 15 秒才收起来 ✓
@@ -6512,6 +6504,8 @@ function applyTheme() {
     // 易读模式也一起推给面板（它有自己的 iframe ✓）
     const _vis = settings().visionMode === 'large' ? 'large' : 'normal';
     for (const v of statusViews) v.panel?.setVision?.(_vis);
+    // 主题 / 易读档会改字号 ⇒ 球与气泡尺寸可能变，下一帧重摆一次
+    scheduleLayoutPass();
 }
 
 function toggleTheme() {
@@ -6532,6 +6526,7 @@ export function openTab(tab) {
     try { clampRootIntoView(); } catch { /* 忽略 */ }
     showPane(tab);
     applyTheme();
+    scheduleLayoutPass();      // 面板出现会挡住番茄钟球 ⇒ 让它躲一次（不再靠每秒 tick 去发现）
 }
 
 // Esc：在设置页就回状态页，在状态页就关面板
@@ -6543,6 +6538,7 @@ export function handleEsc() {
 }
 
 export function closePanel() {
+    const wasOpen = !!els?.root?.classList.contains('show');
     els?.root?.classList.remove('show');
     // ESC 之后它关闭的是主面板，图片还在屏幕上——
     //   那层大图是**外壳挂在 body 上**的（z-index 比面板还高）⇒ 关面板不会带着它走 ✗
@@ -6554,6 +6550,7 @@ export function closePanel() {
     //   为什么必须在"关"的时候收：iframe 一直活着（为了不打断音乐 ✓），
     //   不收的话下次打开还挂着 ✗
     for (const v of statusViews) { try { v.panel?.resetTransientUI?.(); } catch { /* 忽略 */ } }
+    if (wasOpen) scheduleLayoutPass();   // 面板收起 ⇒ 被挡时临时挪走的番茄钟球还回原位
 }
 
 export function togglePanel() {
@@ -6867,8 +6864,11 @@ function placeTimerBubble() {
     if (left + w > window.innerWidth - 8) left = Math.max(8, r.left - w - 10);
     let top = r.top + r.height / 2 - hgt / 2;
     top = Math.max(8, Math.min(window.innerHeight - hgt - 8, top));
-    box.style.left = Math.round(left) + 'px';
-    box.style.top = Math.round(top) + 'px';
+    // ★ 值没变就不写（写回会把排版标脏，下一次量位置又变成强制同步排版）
+    const lx = Math.round(left) + 'px';
+    const ty = Math.round(top) + 'px';
+    if (box.style.left !== lx) box.style.left = lx;
+    if (box.style.top !== ty) box.style.top = ty;
 }
 
 // ---------------------------------------------------------------------------
@@ -6896,8 +6896,12 @@ function achToastHostEl() {
 // ★ 右上角不只我们在弹东西：酒馆自己的提示（推演成功 / 推演失败 / 存档提示…）也是右上角，
 //   它们会直接压在成就卡片上面 ⇒ 弹卡片时量一下提示条的底边，把整摞往下让开 ✓
 //   · 有提示 ⇒ 让到提示下面；提示自己收掉了 ⇒ 再回到 16px
-//   · 卡片还在的那几秒里每 400ms 量一次（提示可能比卡片晚出现，也可能提前消失）
-let achTopTimer = null;
+//   · 卡片还在的那几秒里**不再 400ms 轮询**：盯酒馆提示条（ResizeObserver）+ 盯 body 子节点
+//     （MutationObserver，防提示条比卡片晚建）；尺寸一变就重新让位。两者都是浏览器异步通知，不逼同步排版
+let achTopRO = null;
+let achTopROEl = null;
+let achTopMO = null;
+let achWatchBusy = false;
 
 function achToastReservedTop() {
     let bottom = 0;
@@ -6911,27 +6915,61 @@ function achToastReservedTop() {
 
 function syncAchToastTop() {
     const host = achToastHostEl();
-    // ★ 位置没变就别写回 style（这支是 400ms 一次的心跳，写回会把排版标脏）
+    // ★ 位置没变就别写回 style
     try {
         const topPx = achToastReservedTop() + 'px';
         if (host.style.top !== topPx) host.style.top = topPx;
     } catch { /* 忽略 */ }
     const busy = host.children.length > 0;
-    if (busy && !achTopTimer) {
-        achTopTimer = setInterval(() => { try { syncAchToastTop(); } catch { /* 忽略 */ } }, 400);
-    } else if (!busy && achTopTimer) {
-        try { clearInterval(achTopTimer); } catch { /* 忽略 */ }
-        achTopTimer = null;
+    if (busy === achWatchBusy) { if (busy) ensureAchToastObserver(); return; }
+    achWatchBusy = busy;
+    try { achTopMO?.disconnect?.(); } catch { /* 忽略 */ }
+    achTopMO = null;
+    if (!busy) {
+        try { achTopRO?.disconnect?.(); } catch { /* 忽略 */ }
+        achTopRO = null; achTopROEl = null;
+        return;
     }
+    // 酒馆提示条如果还没建出来 ⇒ 盯着 body 的直接子节点，一出现就重新挂 ResizeObserver
+    try {
+        achTopMO = new MutationObserver(() => { try { syncAchToastTop(); } catch { /* 忽略 */ } });
+        achTopMO.observe(document.body, { childList: true });
+    } catch { achTopMO = null; }
+    ensureAchToastObserver();
+}
+
+function ensureAchToastObserver() {
+    let tc = null;
+    try { tc = document.getElementById('toast-container'); } catch { /* 忽略 */ }
+    if (!tc) {
+        try { achTopRO?.disconnect?.(); } catch { /* 忽略 */ }
+        achTopRO = null; achTopROEl = null;
+        return;
+    }
+    if (typeof ResizeObserver === 'undefined') return;
+    if (achTopRO && achTopROEl === tc) return;
+    try { achTopRO?.disconnect?.(); } catch { /* 忽略 */ }
+    try {
+        achTopROEl = tc;
+        achTopRO = new ResizeObserver(() => { try { syncAchToastTop(); } catch { /* 忽略 */ } });
+        achTopRO.observe(tc);
+    } catch { achTopRO = null; achTopROEl = null; }
 }
 
 function closeAchToast(card, immediately) {
     if (!card || !card.isConnected) return;
     try { clearTimeout(card._bcAchTimer); } catch { /* 忽略 */ }
     card._bcAchTimer = null;
-    if (immediately) { try { card.remove(); } catch { /* 忽略 */ } return; }
+    if (immediately) {
+        try { card.remove(); } catch { /* 忽略 */ }
+        try { syncAchToastTop(); } catch { /* 忽略 */ }
+        return;
+    }
     try { card.classList.add('out'); } catch { /* 忽略 */ }
-    setTimeout(() => { try { card.remove(); } catch { /* 忽略 */ } }, 200);
+    setTimeout(() => {
+        try { card.remove(); } catch { /* 忽略 */ }
+        try { syncAchToastTop(); } catch { /* 忽略 */ }
+    }, 200);
 }
 
 function closeAllAchToasts() {
@@ -7117,6 +7155,7 @@ let timerBallHidden = false;
    ⇒ 所以"全绿"不等于能用，改完必须真跑一次 ✓ */
 let timerBall = null;
 let timerBallLast = '';
+let timerBallLookLast = '';
 let timerKeepAlive = null;      // 保活用的那个静音音频
 // ★ **正在拖球**的时候为 true ⇒ 心跳/躲开那些周期性动作一律不动它（不这么做：拖一秒就位移 ✗）
 let timerBallDragging = false;
@@ -7162,14 +7201,15 @@ function buildTimerBall() {
             onClick: () => { /* 点由上面那个 click 处理，这里留空 ✓ */ },
             // ★ 拖动期间挂起"周期性写位置 + 躲开"（不这么做：拖一秒就位移 ✗）
             onDragStart: () => { timerBallDragging = true; },
-            onDragEnd: () => { timerBallDragging = false; },
+            onDragEnd: () => { timerBallDragging = false; scheduleLayoutPass(); },
             onDrop: (rect) => {
                 timerBallDragging = false;
+                timerBallDodged = false;
                 const t = settings().timer || (settings().timer = {});
                 t.ballX = Math.round(rect.left);
                 t.ballY = Math.round(rect.top);
                 save();
-                try { placeTimerBubble(); } catch { /* 忽略 */ }
+                scheduleLayoutPass();
             },
         });
     } catch (e) { console.warn('[Bodycord] 番茄钟悬浮球拖拽没接上', e); }
@@ -7189,25 +7229,58 @@ function shadeHex(hex, k = 0.6) {
     return '#' + h2(to(m[1])) + h2(to(m[2])) + h2(to(m[3]));
 }
 
+// ★ 位置只由两个来源决定：设置里存的坐标（拖过才有）或 CSS 默认角落。
+//   躲避会临时把球挪到底部，但那不是新坐标 ⇒ 用 key 记住"上一次应用的目标"，
+//   目标没变就**不把球写回旧坐标**（否则躲完下一秒又被拽回被盖住的地方）。
+let timerBallPosKey = null;
+let timerBallDodged = false;
+function applyTimerBallPosition(force = false) {
+    if (!timerBall || timerBallDragging) return;
+    const tcfg = (settings() && settings().timer) || {};
+    const wantL = (tcfg.ballX != null && tcfg.ballY != null) ? tcfg.ballX + 'px' : '';
+    const wantT = (tcfg.ballX != null && tcfg.ballY != null) ? tcfg.ballY + 'px' : '';
+    const key = wantL + '|' + wantT;
+    if (!force && key === timerBallPosKey) return;
+    timerBallPosKey = key;
+    if (timerBall.classList.contains('bc-positioned') !== !!wantL) {
+        timerBall.classList.toggle('bc-positioned', !!wantL);
+    }
+    if (timerBall.style.left !== wantL) timerBall.style.left = wantL;
+    if (timerBall.style.top !== wantT) timerBall.style.top = wantT;
+}
+
 function applyTimerBall(v) {
     const s = timerState || loadTimer();
     // 什么时候在：**开着这个功能 + 计时确实有内容 + 没被"就地收掉"**（跑着 / 暂停在中间）✓
     const on = !!timerCfgOf().ball && (s.running || s.pausedMs > 0) && !timerBallHidden;
+    let wasShown = !!timerBall && timerBall.isConnected && timerBall.style.display === 'flex';
     if (!on) {
-        if (timerBall) timerBall.style.display = 'none';
+        if (timerBall && timerBall.style.display !== 'none') timerBall.style.display = 'none';
+        if (wasShown) scheduleLayoutPass();     // 球收起来后，贴着它的气泡 / 层级关系要重摆一次
         // ⚠️ 这里**不关气泡**：到点那一刻 timerTick 正好把
         //   running / pausedMs 都清了 ⇒ 球按设计该消失，可"到点提醒"的气泡正是同一 tick
         //   刚弹出来的 —— 这边顺手 close 掉就等于"到点了啥都没有"，
         //   跟 fireTimerNotice 上面那条红线（绝不能到点没反馈 ✗）直接矛盾
         return;
     }
-    if (!timerBall || !timerBall.isConnected) { timerBall = buildTimerBall(); timerBallLast = ''; }
+    if (!timerBall || !timerBall.isConnected) {
+        timerBall = buildTimerBall();
+        timerBallLast = '';
+        timerBallLookLast = '';
+        timerBallPosKey = '';
+        timerBallDodged = false;
+        wasShown = false;
+    }
     // ★★ **看不见番茄钟悬浮球** —— 真 BUG，就这一行 ✗
     //   CSS 里 `.bc-timer-ball { display: none }`（默认藏起来、不占地方），
     //   而写 `style.display = ''` —— **清空行内样式 ≠ 显示它**，
     //   只会退回 CSS 那条 `display:none` ⇒ **球永远不显示** ✗
     //   ⇒ 要显示就必须**明确写 flex**（它是个竖排 flex 容器 ✓）
-    timerBall.style.display = 'flex';
+    // ★ 显示档也只在真变的时候写（每秒都写一样的值同样会把样式标脏）
+    if (timerBall.style.display !== 'flex') {
+        timerBall.style.display = 'flex';
+        if (!wasShown) scheduleLayoutPass();
+    }
     // 位置：拖过就听坐标（没拖过用 CSS 默认那个角落 ✓）
     //   ⚠️ 坐标读写都走 settings().timer —— 别读 timerCfgOf()：那份只带
     //     work / rest / ball / chime / keepAlive，**不带坐标** ⇒ 条件恒假，
@@ -7217,16 +7290,7 @@ function applyTimerBall(v) {
     //   （同族：悬浮歌词条拖拽弹回、日程/楼层"别整页重画"✓）
     //   ⇒ 两条修法：① **拖拽期间一律不碰位置、也不躲**（`timerBallDragging` ✓）；
     //              ② **值真变了才写 DOM**（别再每秒无脑写一遍 left/top ✓）
-    if (!timerBallDragging) {
-        const tcfg = (settings() && settings().timer) || {};
-        const wantL = (tcfg.ballX != null && tcfg.ballY != null) ? tcfg.ballX + 'px' : '';
-        const wantT = (tcfg.ballX != null && tcfg.ballY != null) ? tcfg.ballY + 'px' : '';
-        if (timerBall.classList.contains('bc-positioned') !== !!wantL) {
-            timerBall.classList.toggle('bc-positioned', !!wantL);
-        }
-        if (timerBall.style.left !== wantL) timerBall.style.left = wantL;
-        if (timerBall.style.top !== wantT) timerBall.style.top = wantT;
-    }
+    applyTimerBallPosition();
     const work = v.mode !== 'rest';
     const timeTxt = v.over > 0 ? '过 ' + fmtMs(v.over) : fmtMs(v.remain);
     const key = (work ? 'w' : 'r') + '|' + (v.running ? 'run' : 'stop') + '|' + timeTxt;
@@ -7249,32 +7313,38 @@ function applyTimerBall(v) {
     try {
         const t = settings()?.timer || {};
         const img = t.ballImage || settings()?.ui?.fabImage || '';
-        const screenEl = timerBall.querySelector('.bc-tc-screen');
-        const shotEl = timerBall.querySelector('.bc-tc-shot');
-        if (img) {
-            timerBall.classList.add('has-img');
-            if (shotEl) {
-                shotEl.style.backgroundImage = `url(${img})`;
-                shotEl.style.opacity = String(Math.max(0, Math.min(100, Number(t.shotAlpha ?? 100))) / 100);
-            }
-        } else {
-            timerBall.classList.remove('has-img');
-            if (shotEl) { shotEl.style.backgroundImage = ''; shotEl.style.opacity = ''; }
-        }
-        // 壳的颜色：空 ⇒ 用样式表里那组（出厂红 / 番茄那套 ✓）；填了 ⇒ 覆盖壳色，描边自动取深一档
+        const alpha = String(Math.max(0, Math.min(100, Number(t.shotAlpha ?? 100))) / 100);
         const shell = String(t.shellColor || '').trim();
-        if (/^#[0-9a-f]{6}$/i.test(shell)) {
-            timerBall.style.setProperty('--tb-body', shell);
-            timerBall.style.setProperty('--tb-line', shadeHex(shell, 0.55));
-        } else {
-            timerBall.style.removeProperty('--tb-body');
-            timerBall.style.removeProperty('--tb-line');
+        // ★ 外观写操作只在真的变了的时候做：原来每秒都写一遍图 / 透明度 / 壳色，
+        //   写完全一样的值也会把样式标脏，接着量位置就成了强制同步排版
+        const lookKey = img + '|' + alpha + '|' + shell;
+        if (lookKey !== timerBallLookLast) {
+            timerBallLookLast = lookKey;
+            const screenEl = timerBall.querySelector('.bc-tc-screen');
+            const shotEl = timerBall.querySelector('.bc-tc-shot');
+            if (img) {
+                timerBall.classList.add('has-img');
+                if (shotEl) {
+                    shotEl.style.backgroundImage = `url(${img})`;
+                    shotEl.style.opacity = alpha;
+                }
+            } else {
+                timerBall.classList.remove('has-img');
+                if (shotEl) { shotEl.style.backgroundImage = ''; shotEl.style.opacity = ''; }
+            }
+            // 壳的颜色：空 ⇒ 用样式表里那组（默认红 / 番茄那套 ✓）；填了 ⇒ 覆盖壳色，描边自动取深一档
+            if (/^#[0-9a-f]{6}$/i.test(shell)) {
+                timerBall.style.setProperty('--tb-body', shell);
+                timerBall.style.setProperty('--tb-line', shadeHex(shell, 0.55));
+            } else {
+                timerBall.style.removeProperty('--tb-body');
+                timerBall.style.removeProperty('--tb-line');
+            }
+            if (screenEl) screenEl.setAttribute('aria-hidden', 'true');
         }
-        if (screenEl) screenEl.setAttribute('aria-hidden', 'true');
     } catch { /* 忽略 */ }
-    // 气泡跟着球走（球拖了、窗口变了，气泡别掉队 ✓）
-    try { dodgeTimerBall(); } catch { /* 忽略 */ }
-    try { placeTimerBubble(); } catch { /* 忽略 */ }
+    // ★ 气泡定位 / 躲避**不在每秒 tick 里做**（写外观再量位置的读写交替就是强制同步排版的来源）；
+    //   改由事件触发：球显示/隐藏、面板开关、拖拽结束、resize、歌词条显隐，统一进 scheduleLayoutPass()
 }
 
 /**
@@ -7311,9 +7381,14 @@ function dodgeTimerBall() {
         }
         return false;
     };
-    if (!covered(box())) return;        // 没被挡 ⇒ 不动 ✓
+    if (!covered(box())) {
+        // 没被挡 ⇒ 不动；但如果上一轮为了躲面板临时挪过，现在要还回玩家自己的位置 / 默认角落
+        if (timerBallDodged) { timerBallDodged = false; applyTimerBallPosition(true); }
+        return;
+    }
     const w = el.offsetWidth || 76, h = el.offsetHeight || 76;
     const put = (left, top) => {
+        timerBallDodged = true;
         el.classList.add('bc-positioned');
         el.style.left = Math.round(left) + 'px';
         el.style.top = Math.round(top) + 'px';
@@ -7481,7 +7556,7 @@ export function initTimer() {
     if (!initTimer._hooked) {
         initTimer._hooked = true;
         // ★ 2026-11-13：转屏时 resize 会连发 ⇒ 同一帧只算一次气泡位置 ✓
-        window.addEventListener('resize', rafOnce(() => { try { placeTimerBubble(); } catch { /* 忽略 */ } }));
+        window.addEventListener('resize', rafOnce(() => { scheduleLayoutPass(); }));
     }
 }
 
@@ -7730,6 +7805,48 @@ function rafOnce(fn) {
     };
 }
 
+/**
+ * ★★ 所有"读位置再摆"的活（夹悬浮球 / 提醒气泡跟随 / 番茄钟躲开与气泡定位 /
+ *   成就提示让位）统一从这里进：**只在真会变几何的事情之后**调，下一帧跑一次。
+ *
+ * 为什么不再放进 1.2 秒心跳：样式一变脏，getBoundingClientRect / offsetWidth /
+ * getComputedStyle 这些读就会逼浏览器当场同步排版；长聊天里流式输出随时在改 DOM，
+ * 心跳每隔 1.2 秒插进来量一次，整页排版每次都被迫提前算。**心跳只做状态同步，不量位置。**
+ */
+let _layoutRaf = 0;
+let _layoutRetry = 0;
+
+function scheduleLayoutPass() {
+    if (_layoutRaf) return;
+    try {
+        _layoutRaf = requestAnimationFrame(() => {
+            _layoutRaf = 0;
+            try { runLayoutPass(); } catch { /* 忽略 */ }
+        });
+    } catch {
+        _layoutRaf = 0;
+        try { runLayoutPass(); } catch { /* 忽略 */ }
+    }
+}
+
+function runLayoutPass() {
+    if (!els) return;
+    let clamped = true;
+    if (!fabDragging) { try { clamped = clampFabIntoView(); } catch { clamped = true; } }
+    try { placeReminderBubble(); } catch { /* 忽略 */ }
+    try { placeTimerBubble(); } catch { /* 忽略 */ }
+    try { dodgeTimerBall(); } catch { /* 忽略 */ }
+    // 没有成就卡时不碰酒馆提示条（也避免白建一个空容器）
+    try { if (achToastHost?.isConnected && achToastHost.children.length) syncAchToastTop(); } catch { /* 忽略 */ }
+    // 开局 / 节点刚挂回去时可能还没排完版（rect 全是 0）：最多再等几帧，用完就停，
+    // 不能退回成常驻轮询
+    if (clamped === false) {
+        if (_layoutRetry < 10) { _layoutRetry++; scheduleLayoutPass(); }
+    } else {
+        _layoutRetry = 0;
+    }
+}
+
 function attachFabHandlers() {
     if (!els?.fab) return;
     makeDraggable(els.fab, els.fab, {
@@ -7739,11 +7856,11 @@ function attachFabHandlers() {
             if (fabHoldOpened) { fabHoldOpened = false; return; }
             try { togglePanel(); } catch (e) { console.error('[Bodycord] 开面板失败', e); showStartupError(e); }
         },
-        // ★ 拖的期间别让心跳里的 clampFabIntoView() 把球拽回存档位置 ✓
+        // ★ 拖的期间别让布局整理里的 clampFabIntoView() 把球拽回存档位置 ✓
         onDragStart: () => { fabDragging = true; },
         // ★ 拖球时让贴在它旁边的提醒气泡**实时跟** ✓（不实时跟容易出现位移 BUG）
         onMove: () => followBubbleToFab(),
-        onDragEnd: () => { fabDragging = false; try { placeReminderBubble(); } catch { /* 忽略 */ } },
+        onDragEnd: () => { fabDragging = false; scheduleLayoutPass(); },
         onDrop: (rect) => {
             fabDragging = false;
             fabHoldOpened = false;      // 拖过 ⇒ 不是长按那一次，别再吃掉后面的点击 ✓
@@ -7756,15 +7873,33 @@ function attachFabHandlers() {
     // ★ 窗口尺寸一变也让气泡跟一次（原来得等下一次心跳 ⇒ 会错位一秒多 ✗）
     //   ★ 同时把球夹回屏幕里（转屏 / 把窗口拖窄之后球不能跑到屏幕外 ✓）
     //   ★ 2026-11-13：转屏时会连着来一串 resize ⇒ 同一帧只做一次 ✓
-    const onViewportChange = rafOnce(() => {
-        if (!fabDragging) { try { clampFabIntoView(); } catch { /* 忽略 */ } }
-        followBubbleToFab();
-    });
+    const onViewportChange = rafOnce(() => { scheduleLayoutPass(); });
     try { window.addEventListener('resize', onViewportChange); } catch { /* 忽略 */ }
     try { window.visualViewport?.addEventListener?.('resize', onViewportChange); } catch { /* 忽略 */ }
     // ★ 开局量一次：某些宿主（手机 / Luker）算出来的包含块不一样，球可能落在屏幕外 ⇒ 先夹一次
-    //   （这一刻还没排完版就什么也不做，后面心跳里还会再夹 ✓）
-    try { requestAnimationFrame(() => { try { clampFabIntoView(); } catch { /* 忽略 */ } }); } catch { /* 忽略 */ }
+    //   （这一刻还没排完版 ⇒ runLayoutPass 里最多再等几帧重试，不会落回常驻轮询 ✓）
+    scheduleLayoutPass();
+    // ★ 异步兜底：宿主脚本改布局（换字体 / 改包含块）可能不发 resize ⇒ IntersectionObserver
+    //   在浏览器渲染阶段算可见性，回调里直接带 rect，**不用我们读布局**；球只要不是完整可见就重排一次
+    watchFabVisibility();
+}
+
+let _fabIO = null;
+function watchFabVisibility() {
+    if (!els?.fab || typeof IntersectionObserver === 'undefined') return;
+    try { _fabIO?.disconnect?.(); } catch { /* 忽略 */ }
+    try {
+        _fabIO = new IntersectionObserver((entries) => {
+            for (const e of entries) {
+                if (e.isIntersecting && e.intersectionRatio >= 1) continue;   // 完整可见 ⇒ 不用动
+                const r = e.boundingClientRect;
+                if (!r || !r.width || !r.height) continue;                     // display:none 之类的隐藏态
+                scheduleLayoutPass();
+                return;
+            }
+        }, { threshold: [1] });
+        _fabIO.observe(els.fab);
+    } catch { _fabIO = null; }
 }
 
 /** 开局就炸的时候，别让界面一片空白 —— 把错误画在面板位置上 */
@@ -7908,6 +8043,7 @@ export function applyFabLook() {
         fab.style.top = s.ui.fabY + 'px';
         clampFabIntoView();
     }
+    scheduleLayoutPass();     // 换了球图 / 大小后，提醒气泡要跟着重摆
 }
 
 /**
@@ -7950,21 +8086,22 @@ export function fabClampTarget(o) {
     };
 }
 
+/** @returns {boolean} 量到了就 true；没元素 / 视口为 0 / 还没排完版（rect 全 0）⇒ false（调用方决定要不要重试） */
 export function clampFabIntoView(fabEl = null) {
     const fab = fabEl || els?.fab;
-    if (!fab) return;
+    if (!fab) return false;
     const vw = window.innerWidth || 0;
     const vh = window.innerHeight || 0;
-    if (!vw || !vh) return;
+    if (!vw || !vh) return false;
     const r = fab.getBoundingClientRect();
-    if (!r.width || !r.height) return;      // 还没排完版，等下一轮
+    if (!r.width || !r.height) return false;      // 还没排完版，等下一轮
     const inView = r.top >= -0.5 && r.left >= -0.5 && r.bottom <= vh + 0.5 && r.right <= vw + 0.5;
     const t = fabClampTarget({
         inView, left: r.left, top: r.top,
         // ★ 宽高已经从同一个 rect 里拿到了，别再读 offsetWidth / offsetHeight（多读一次就多一次排版查询）
         bw: r.width || 54, bh: r.height || 54, vw, vh, pad: 8,
     });
-    if (!t) return;
+    if (!t) return true;
     // ⚠️ 只改显示、**不改存档**：回到大屏时球还在原来那个位置 ✓
     // ★★ 2026-11-13：写的是**要挪多少**（位移），不是"绝对坐标" ——
     //   有的宿主把 body 设成 fixed 或给祖先加 transform ⇒ `left/top` 参照的不是视口，
@@ -7979,6 +8116,7 @@ export function clampFabIntoView(fabEl = null) {
     fab.classList.add('bc-positioned');
     if (fab.style.left !== lx) fab.style.left = lx;
     if (fab.style.top !== ly) fab.style.top = ly;
+    return true;
 }
 
 export function resetFabPosition() {
